@@ -1,4 +1,4 @@
-import {useRef, useState, type ReactNode, type RefObject, type MouseEvent} from "react";
+import {useEffect, useRef, useState, type ReactNode, type RefObject, type MouseEvent} from "react";
 import {Dialog, DialogContent, DialogTitle} from "./components/ui/dialog";
 import {Button} from "./components/ui/button";
 import ShellIcon from "./ShellIcon";
@@ -12,7 +12,7 @@ type Props = {
     conversations: Conversation[]; projects: Project[]; groups: ProjectGroup[]; selectedId: number; projectFilter: number | null;
     busy: boolean; query: string; matches: number[] | null; recentIds: number[];
     searchRef: RefObject<HTMLInputElement | null>; children: ReactNode;
-    onQuery: (query: string) => void; onFilter: (id: number | null) => void;
+    onQuickOpen: (trigger: HTMLElement) => void; onQuery: (query: string) => void; onFilter: (id: number | null) => void;
     onSelect: (id: number) => void; onNew: () => void; onNewProject: () => void;
     onNewGroup: () => void; onDeleteGroup: (group: ProjectGroup) => void; onMoveProject: (id: number, groupId: number | null) => void;
     onRename: (target: {kind: "project" | "conversation" | "group"; id: number; title: string}) => void;
@@ -29,6 +29,12 @@ export default function ProjectSidebar(props: Props) {
         try { const saved = JSON.parse(localStorage.getItem("navigation.collapsedGroups") ?? "[]"); return Array.isArray(saved) ? saved.filter(Number.isInteger) : []; }
         catch { return []; }
     });
+    useEffect(() => {
+        const project = props.projects.find((item) => item.id === props.projectFilter && !item.archived);
+        if (!project) return;
+        setCollapsed((items) => items.filter((id) => id !== project.id));
+        if (project.group_id !== null) setCollapsedGroups((items) => items.filter((id) => id !== project.group_id));
+    }, [props.projectFilter, props.projects]);
     const [target, setTarget] = useState<Target | null>(null);
     const menuTrigger = useRef<HTMLElement | null>(null);
     const activeProjects = props.projects.filter((item) => !item.archived);
@@ -74,6 +80,7 @@ export default function ProjectSidebar(props: Props) {
     return <>
         <div className="navigation-tools">
             <button type="button" className="secondary-button" disabled={props.busy} onClick={props.onNew}>Новая беседа</button>
+            <button type="button" className="secondary-button" onClick={(event) => props.onQuickOpen(event.currentTarget)}>Быстрое открытие · ⌘K</button>
             <input ref={props.searchRef} type="search" aria-label="Поиск бесед" placeholder="Поиск бесед" maxLength={100} value={props.query} onChange={(event) => props.onQuery(event.target.value)}/>
             <select aria-label="Выбранный проект" value={props.projectFilter ?? -1} onChange={(event) => props.onFilter(Number(event.target.value) === -1 ? null : Number(event.target.value))}>
                 <option value={-1}>Все беседы</option><option value={0}>Без проекта</option>
@@ -82,9 +89,10 @@ export default function ProjectSidebar(props: Props) {
         </div>
         <nav className="navigation-scroll" aria-label="Проекты и беседы">
             {props.children}
+            {!!active.filter((item) => item.pinned).length && <section aria-label="Закреплённые беседы"><h2>Закреплённые</h2>{active.filter((item) => item.pinned).map(row)}</section>}
             {!!recent.length && !props.query.trim() && props.projectFilter === null && <section aria-label="Недавние беседы"><h2>Недавние</h2>{recent.map(row)}</section>}
             <div className="navigation-section-heading"><h2>Проекты</h2><button type="button" className="secondary-button" onClick={props.onNewGroup}>Новая группа</button><button type="button" className="secondary-button" onClick={props.onNewProject}>Создать</button></div>
-            {props.groups.map((group) => <section key={group.id} aria-label={`Группа ${group.title}`}>
+            {props.groups.filter((group) => props.projectFilter === null || activeProjects.some((item) => item.group_id === group.id && item.id === props.projectFilter)).map((group) => <section key={group.id} aria-label={`Группа ${group.title}`}>
                 <div className="navigation-row" onContextMenu={(event) => contextMenu(event, {kind: "group", item: group})}>
                     <button type="button" className="navigation-title" aria-expanded={!collapsedGroups.includes(group.id) || !!props.query.trim()} title={group.title} onClick={() => toggleGroup(group.id)}><span>{group.title}</span><span aria-hidden="true">{collapsedGroups.includes(group.id) && !props.query.trim() ? "›" : "⌄"}</span></button>
                     <button type="button" className="navigation-menu" aria-label={`Действия группы ${group.title}`} onClick={(event) => showMenu({kind: "group", item: group}, event.currentTarget)}><ShellIcon name="more"/></button>
@@ -92,7 +100,7 @@ export default function ProjectSidebar(props: Props) {
                 {(!collapsedGroups.includes(group.id) || !!props.query.trim()) && <div className="project-conversations">{projectRows(activeProjects.filter((item) => item.group_id === group.id))}</div>}
             </section>)}
             {projectRows(activeProjects.filter((item) => item.group_id === null))}
-            {(props.projectFilter === null || props.projectFilter === 0) && <section aria-label="Беседы без проекта"><h2>Без проекта</h2>{active.filter((item) => item.project_id === null).map(row)}</section>}
+            {(props.projectFilter === null || props.projectFilter === 0) && active.some((item) => item.project_id === null) && <section aria-label="Беседы без проекта"><h2>Без проекта</h2>{active.filter((item) => item.project_id === null).map(row)}</section>}
             {!filtered.length && (props.projectFilter === 0 || !activeProjects.length) && <p className="sidebar-empty">{props.query.trim() ? "Ничего не найдено" : "Пока нет бесед"}</p>}
             {!!archived.length && <details open={!!props.query.trim()}><summary>Архив бесед</summary>{archived.map(row)}</details>}
             {props.projects.some((item) => item.archived) && <details open={!!props.query.trim()}><summary>Архив проектов</summary>{props.projects.filter((item) => item.archived).map((item) => <section key={item.id}>

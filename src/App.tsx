@@ -200,6 +200,7 @@ export default function App() {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [paletteOpen, setPaletteOpen] = useState(false);
     const [paletteQuery, setPaletteQuery] = useState("");
+    const [paletteMatches, setPaletteMatches] = useState<{query: string; items: Conversation[]}>({query: "", items: []});
     const checkAfterSlash = useRef(false);
     const navigation = useNavigationLayout();
     const focusPromptOnSheetClose = useRef(false);
@@ -300,12 +301,10 @@ export default function App() {
     useEffect(() => {
         function onShortcut(event: KeyboardEvent) {
             const target = event.target;
-            const typing = target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
             if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || !(event.metaKey || event.ctrlKey) || paletteOpen || settingsOpen) return;
             const shortcut = event.key.toLowerCase();
             const dialogs = document.querySelectorAll('[role="dialog"], dialog[open]');
-            if (dialogs.length && !(shortcut === "b" && dialogs.length === 1 && dialogs[0].classList.contains("navigation-sheet"))) return;
-            if (shortcut === "k" && typing) return;
+            if (dialogs.length && !(["b", "k"].includes(shortcut) && dialogs.length === 1 && dialogs[0].classList.contains("navigation-sheet"))) return;
             if (!["k", "n", "b", ","].includes(shortcut)) return;
             event.preventDefault();
             if (shortcut === "b") navigation.setOpen(!navigation.open);
@@ -496,6 +495,18 @@ export default function App() {
         }, 150);
         return () => { current = false; window.clearTimeout(timer); };
     }, [conversationSearch, conversations, projectFilter]);
+
+    useEffect(() => {
+        const query = paletteQuery.trim();
+        if (!paletteOpen || !query) { setPaletteMatches({query: "", items: []}); return; }
+        let current = true;
+        const timer = window.setTimeout(() => {
+            invoke<Conversation[]>("search_conversations", {query, projectFilter: null})
+                .then((items) => { if (current) setPaletteMatches({query, items: items.filter((item) => !item.archived)}); })
+                .catch((reason) => { if (current) report("search", reason); });
+        }, 150);
+        return () => { current = false; window.clearTimeout(timer); };
+    }, [paletteOpen, paletteQuery]);
 
     const currentConversation = conversations.find((item) => item.id === conversationId && !item.archived);
     const conversationProjectId = projects.find((item) => item.id === currentConversation?.project_id && !item.archived)?.id ?? null;
@@ -1146,7 +1157,16 @@ export default function App() {
         {id: "attach", label: "Прикрепить текстовый файл"},
         {id: "attach-image", label: "Прикрепить изображение"},
         {id: "artifact", label: "Открыть последний результат"},
-    ].filter((command) => command.label.toLocaleLowerCase().includes(paletteQuery.trim().toLocaleLowerCase()));
+    ].filter((command) => command.label.toLocaleLowerCase().includes(paletteQuery.trim().toLocaleLowerCase())).slice(0, paletteQuery.trim() ? undefined : 3);
+    const paletteConversations = paletteQuery.trim() ? (paletteMatches.query === paletteQuery.trim() ? paletteMatches.items : []) : recentIds.map((id) => conversations.find((item) => item.id === id && !item.archived)).filter((item): item is Conversation => !!item).slice(0, 10);
+    const paletteProjects = paletteQuery.trim() ? projects.filter((item) => !item.archived && item.title.toLocaleLowerCase().includes(paletteQuery.trim().toLocaleLowerCase())) : [];
+
+    function paletteResultKeyDown(event: React.KeyboardEvent<HTMLButtonElement>) {
+        const buttons = Array.from(event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+        const index = buttons.indexOf(event.currentTarget);
+        if (event.key === "ArrowDown") { event.preventDefault(); buttons[(index + 1) % buttons.length]?.focus(); }
+        else if (event.key === "ArrowUp") { event.preventDefault(); if (index === 0) paletteInput.current?.focus(); else buttons[index - 1]?.focus(); }
+    }
 
     function runSlashCommand(command: string, slashRemainder: string) {
         if (command === "new") { void createConversation(slashRemainder); return; }
@@ -1196,7 +1216,7 @@ export default function App() {
     }
     const sidebar = <ProjectSidebar conversations={conversations} projects={projects} groups={projectGroups} selectedId={conversationId}
         projectFilter={projectFilter} busy={busy} query={conversationSearch} matches={searchMatches} recentIds={recentIds}
-        searchRef={chatSearchField} onQuery={setConversationSearch} onFilter={(id) => { setProjectFilter(id); setSearchMatches(null); }}
+        searchRef={chatSearchField} onQuickOpen={(trigger) => { paletteTrigger.current = trigger; setPaletteQuery(""); setPaletteOpen(true); }} onQuery={setConversationSearch} onFilter={(id) => { setProjectFilter(id); setSearchMatches(null); }}
         onSelect={(id) => void switchConversation(id).then((switched) => { if (switched) setTasksView(false); })} onNew={() => void createConversation()} onNewProject={() => void createProject()}
         onNewGroup={() => setRenameTarget({kind: "group", id: 0, title: ""})} onDeleteGroup={(group) => void deleteProjectGroup(group)} onMoveProject={(id, groupId) => void moveProjectToGroup(id, groupId)}
         onRename={setRenameTarget} onArchive={(item) => void archiveConversation(item)} onPin={(item) => void togglePin(item)}
@@ -1684,31 +1704,25 @@ export default function App() {
               <DialogContent className="command-palette" aria-describedby={undefined}
                     onOpenAutoFocus={(event) => { event.preventDefault(); paletteInput.current?.focus(); }}
                     onCloseAutoFocus={(event) => { event.preventDefault(); (paletteTrigger.current?.isConnected ? paletteTrigger.current : promptField.current)?.focus(); }}>
-                <DialogTitle id="command-palette-title">Команды</DialogTitle>
-                <input ref={paletteInput} type="search" aria-label="Поиск команд" placeholder="Введите команду…"
-                       value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)}
+                <DialogTitle id="command-palette-title">Быстрое открытие</DialogTitle>
+                <input ref={paletteInput} type="search" aria-label="Поиск бесед, проектов и команд" placeholder="Поиск бесед и проектов…"
+                       value={paletteQuery} onChange={(event) => { setPaletteQuery(event.target.value); }}
                        onKeyDown={(event) => {
+                           if (event.nativeEvent.isComposing) return;
                            const buttons = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(".command-list button:not(:disabled)");
                            if (event.key === "ArrowDown" && buttons?.length) { event.preventDefault(); buttons[0].focus(); }
-                           else if (event.key === "Enter" && buttons?.length === 1) { event.preventDefault(); buttons[0].click(); }
+                           else if (event.key === "Enter" && buttons?.length) { event.preventDefault(); buttons[0].click(); }
                        }}/>
                 <div className="command-list">
+                    {paletteConversations.map((item) => <button key={`conversation-${item.id}`} type="button" className="secondary-button" disabled={busy}
+                        onKeyDown={paletteResultKeyDown} onClick={() => { closePalette(); void switchConversation(item.id).then((switched) => { if (switched) setTasksView(false); }); }}>Беседа · {item.title}</button>)}
+                    {paletteProjects.map((item) => <button key={`project-${item.id}`} type="button" className="secondary-button"
+                        onKeyDown={paletteResultKeyDown} onClick={() => { closePalette(); setConversationSearch(""); setSearchMatches(null); setProjectFilter(item.id); setTasksView(false); navigation.setOpen(true); }}>Проект · {item.title}</button>)}
                     {paletteCommands.map((command) => <button key={command.id} type="button" className="secondary-button"
                         disabled={busy && ["new", "context", "attach", "attach-image"].includes(command.id)}
-                        onKeyDown={(event) => {
-                            const buttons = Array.from(event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
-                            const index = buttons.indexOf(event.currentTarget);
-                            if (event.key === "ArrowDown") {
-                                event.preventDefault();
-                                buttons[(index + 1) % buttons.length]?.focus();
-                            } else if (event.key === "ArrowUp") {
-                                event.preventDefault();
-                                if (index === 0) paletteInput.current?.focus();
-                                else buttons[index - 1]?.focus();
-                            }
-                        }}
+                        onKeyDown={paletteResultKeyDown}
                         onClick={() => { closePalette(); requestAnimationFrame(() => runCommand(command.id)); }}>{command.label}{command.shortcut && <span>{command.shortcut}</span>}</button>)}
-                    {!paletteCommands.length && <p>Команды не найдены.</p>}
+                    {!paletteCommands.length && !paletteConversations.length && !paletteProjects.length && <p>Ничего не найдено.</p>}
                 </div>
                 <p className="palette-hint">↑ ↓ выбрать · Enter открыть · Esc закрыть · ⌘K / Ctrl+K</p>
               </DialogContent>
