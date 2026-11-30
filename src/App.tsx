@@ -1344,7 +1344,7 @@ export default function App() {
                                 <small>{statusLabel[message.status] ?? message.status}</small>}
                             {message.role === "assistant" && <small>
                                 Модель: {attempt?.model_id ?? context?.model_id ?? "неизвестна"}
-                                {source === "mock" ? " · Тестовый ответ" : source === "unknown" ? " · Источник неизвестен" : source === "ollama" ? " · Локально · Ollama" : ""}
+                                {source === "mock" ? " · Исторический тест" : source === "unknown" ? " · Источник неизвестен" : source === "ollama" ? " · Локально · Ollama" : ""}
                                 {message.status === "completed" ? " · Завершено" : ` · ${statusLabel[message.status] ?? message.status}`}
                             </small>}
                             {message.role === "assistant" && (message.status === "interrupted" || message.status === "failed" || message.status === "stopped") && <AnswerFailure key={`${message.id}:${message.status}`} assistantId={message.id} status={message.status}
