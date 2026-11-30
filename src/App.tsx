@@ -69,8 +69,6 @@ type Theme = "system" | "light" | "dark";
 type ProjectMaterial = { id: number; name: string; version: number; size: number; sha256: string };
 type ProjectFolderFile = { relative_path: string; size: number | null; blocked_reason: string | null };
 type ProjectFolderView = { folder_name: string; max_entries: number; max_file_bytes: number; files: ProjectFolderFile[] };
-type SyntheticTask = { id: number; title: string; status: "awaiting_approval" | "completed" | "denied"; created_at: number;
-    steps: { id: number; ordinal: number; action: string; decision: "pending" | "approved" | "denied"; result: string | null }[] };
 type PreparedScheduledAgentTask = {prompt: string; run_id: number};
 type AgentBoard = {
     plan: {id: number; ordinal: number; action: string; status: "pending" | "completed"}[];
@@ -125,7 +123,9 @@ export default function App() {
     const confirmationTrigger = useRef<HTMLElement | null>(null);
     const [composerSettingsOpen, setComposerSettingsOpen] = useState(false);
     const isMac = /Macintosh|Mac OS X/.test(navigator.userAgent);
-    const [modelSource, setModelSource] = useState<"simpleclaw" | "ollama">("simpleclaw");
+    const [modelSource, setModelSource] = useState<"simpleclaw" | "ollama">(() => {
+        try { return localStorage.getItem("model.source") === "ollama" ? "ollama" : "simpleclaw"; } catch { return "simpleclaw"; }
+    });
     const currentModelSource = useRef(modelSource);
     currentModelSource.current = modelSource;
     const activeConversation = useRef(conversationId);
@@ -166,14 +166,15 @@ export default function App() {
         stopVoiceRecording, cancelVoiceRecording, cancelVoicePermission, transcribeVoice} = useVoiceInput({catalog, setCatalog, clear, report});
     const [categories, setCategories] = useState<ModelCategory[]>([]);
 
-    const [modelId, setModelId] = useState("local-mock");
+    const [modelId, setModelId] = useState(() => {
+        try { const saved = localStorage.getItem("model.id") ?? ""; return saved === "local-mock" ? "" : saved; } catch { return ""; }
+    });
     const [ollamaModels, setOllamaModels] = useState<string[]>([]);
     const [ollamaStatus, setOllamaStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
     const ollamaRequest = useRef(0);
     const [agentMode, setAgentMode] = useState(false);
     const [agentSkill, setAgentSkill] = useState<AgentSkill | null>(null);
     const [responseStyle, setResponseStyle] = useState<ContextPreview["response_style"]>("balanced");
-    const [syntheticTasks, setSyntheticTasks] = useState<SyntheticTask[]>([]);
     const [view, setView] = useState<"chat" | "tasks" | "image">("chat");
     const tasksView = view === "tasks";
     const imageView = view === "image";
@@ -337,10 +338,6 @@ export default function App() {
         return items;
     }
 
-    async function refreshSyntheticTasks() {
-        setSyntheticTasks(await invoke<SyntheticTask[]>("list_synthetic_tasks"));
-    }
-
     function confirmAction(message: string): Promise<boolean> {
         if (confirmationResolve.current) return Promise.resolve(false);
         confirmationTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -441,22 +438,6 @@ export default function App() {
         requestAnimationFrame(() => promptField.current?.focus());
     }
 
-    async function startSyntheticTask() {
-        try {
-            await invoke("start_synthetic_task");
-            await refreshSyntheticTasks();
-            clear("startSyntheticTask");
-        } catch (reason) { report("startSyntheticTask", reason); }
-    }
-
-    async function decideSyntheticStep(taskId: number, stepId: number, decision: "approve" | "deny") {
-        try {
-            await invoke(decision === "approve" ? "approve_synthetic_step" : "deny_synthetic_step", {taskId, stepId});
-            await refreshSyntheticTasks();
-            clear("decideSyntheticStep");
-        } catch (reason) { report("decideSyntheticStep", reason); }
-    }
-
     async function refreshOllamaCatalog() {
         const request = ++ollamaRequest.current;
         setOllamaStatus("loading");
@@ -550,7 +531,6 @@ export default function App() {
         invoke<ContextPreview["response_style"]>("get_response_style").then(setResponseStyle).catch((reason) => report("responseStyle", reason));
         invoke<ModelCategory[]>("list_model_categories").then(setCategories).catch((reason) => report("categories", reason));
         invoke<boolean>("key_status").then(setKeySaved).catch((reason) => report("keyStatus", reason));
-        invoke<SyntheticTask[]>("list_synthetic_tasks").then(setSyntheticTasks).catch((reason) => report("syntheticTasks", reason));
 
         void refreshModelCatalog();
     }, []);
@@ -842,12 +822,10 @@ export default function App() {
             setPlanDraft(""); setQueueDraft(""); setSteeringDraft(""); setBoardInputSource(null);
             activeConversation.current = nextId;
             setConversationId(nextId);
-            await Promise.all([refreshAgentBoard(nextId), refreshAgentSkill(nextId), refreshSyntheticTasks()]);
+            await Promise.all([refreshAgentBoard(nextId), refreshAgentSkill(nextId)]);
             await reload(nextId);
             setCatalog(await invoke<ModelCatalog | null>("list_models"));
             setCategories(await invoke<ModelCategory[]>("list_model_categories"));
-            setModelSource("simpleclaw");
-            setModelId("local-mock");
             setPendingAttachments([]);
             setSelectedArtifactId(null);
             setContextPreview(null);
@@ -880,7 +858,7 @@ export default function App() {
     }
 
     async function submitPrompt() {
-        if (busy || dropBusy.current || !prompt.trim()) return;
+        if (busy || dropBusy.current || !prompt.trim() || !modelId) return;
         if (!contextPreview?.confirmation_id || previewSignature !== contextSignature()) {
             await checkContext();
             return;
@@ -1064,7 +1042,7 @@ export default function App() {
     liveContextSignature.current = contextSignature();
 
     async function checkContext() {
-        if (dropBusy.current || contextCheckingRef.current || busy) return;
+        if (dropBusy.current || contextCheckingRef.current || busy || !modelId) return;
         contextCheckingRef.current = true;
         setContextChecking(true);
         const request = ++contextRequest.current;
@@ -1350,7 +1328,7 @@ export default function App() {
                     {visible.map((message) => {
                         const attempt = history.attempts.find((item) => item.assistant_id === message.id);
                         const context = history.contexts.find((item) => item.assistant_id === message.id)?.context;
-                        const source = answerSource(attempt?.model_id ?? context?.model_id, context?.model_source);
+                        const source = answerSource(attempt?.model_id ?? (context?.model_id === "local-mock" ? "local-mock" : undefined), context?.model_source);
                         const localAttempt = source === "ollama" || source === "mock";
                         return (
                         <article className={`message message-${message.role}`} key={message.id}>
@@ -1367,7 +1345,7 @@ export default function App() {
                                 <small>{statusLabel[message.status] ?? message.status}</small>}
                             {message.role === "assistant" && <small>
                                 Модель: {attempt?.model_id ?? context?.model_id ?? "неизвестна"}
-                                {context?.model_source === "ollama" ? " · Локально · Ollama" : ""}
+                                {source === "mock" ? " · Тестовый ответ" : source === "unknown" ? " · Источник неизвестен" : source === "ollama" ? " · Локально · Ollama" : ""}
                                 {message.status === "completed" ? " · Завершено" : ` · ${statusLabel[message.status] ?? message.status}`}
                             </small>}
                             {message.role === "assistant" && (message.status === "interrupted" || message.status === "failed" || message.status === "stopped") && <AnswerFailure key={`${message.id}:${message.status}`} assistantId={message.id} status={message.status}
@@ -1432,7 +1410,17 @@ export default function App() {
                                         </button>
                                     ))}
                                     <button type="button" className="secondary-button" disabled={busy}
-                                            onClick={() => void retry(message.id)}>Повторить · новый ответ
+                                            onClick={() => {
+                                                if (source !== "mock" && source !== "unknown") { void retry(message.id); return; }
+                                                const original = history.messages.find((item) => item.id === message.parent_id && item.role === "user");
+                                                if (!original || prompt.trim()) { report("send", "Очистите текущий черновик; исходное сообщение должно быть доступно."); return; }
+                                                setPrompt(original.content);
+                                                setModelId("");
+                                                setAgentMode(false);
+                                                setContextPreview(null);
+                                                notify("Текст перенесён в черновик. Выберите модель и проверьте вложения перед отправкой.", "historical-draft", 8000);
+                                                requestAnimationFrame(() => promptField.current?.focus());
+                                            }}>{source === "mock" || source === "unknown" ? "Создать черновик" : "Повторить · новый ответ"}
                                     </button>
                                 </div>
                             )}
@@ -1503,7 +1491,7 @@ export default function App() {
                     choosingWindow={choosingWindow} hasSnapshot={!!capturedSnapshot} isMac={isMac} captureWindowSnapshot={captureWindowSnapshot}
                     submitPrompt={submitPrompt} stop={stop} contextChecking={contextChecking}
                     contextReady={!!contextPreview?.confirmation_id && previewSignature === contextSignature()}
-                    actionDisabled={contextChecking || dropLoading || !prompt.trim() || (!!contextPreview?.confirmation_id && previewSignature === contextSignature() && ((modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved) || (hasImage && !imageModelSupported)))}
+                    actionDisabled={contextChecking || dropLoading || !modelId || !prompt.trim() || (!!contextPreview?.confirmation_id && previewSignature === contextSignature() && ((modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved) || (hasImage && !imageModelSupported)))}
                     beforeInput={<>
                     {operationErrors("attachment")}
                     {dropResults.length > 0 && <div className="file-drop-results" aria-live="polite">{dropResults.map((item, index) => <div key={index}>{item.name}: {item.status}</div>)}</div>}
@@ -1641,7 +1629,7 @@ export default function App() {
                     tools={<>
                             <ModelPicker models={catalog?.models ?? []} categories={categories} value={modelId} source={modelSource} ollamaModels={ollamaModels} ollamaStatus={ollamaStatus} onRefreshOllama={() => void refreshOllamaCatalog()} disabled={busy}
                                          fetchedAt={catalog?.fetched_at ?? null} catalogFailed={errors.some((error) => error.area === "catalog")}
-                                         onChange={(id, source) => { setModelSource(source); setModelId(id); if (source === "ollama" || id !== "gpt-oss-20b") setAgentMode(false); setContextPreview(null); }}/>
+                                         onChange={(id, source) => { setModelSource(source); setModelId(id); try { localStorage.setItem("model.source", source); localStorage.setItem("model.id", id); } catch { /* Selection still works for this session. */ } if (source === "ollama" || id !== "gpt-oss-20b") setAgentMode(false); setContextPreview(null); }}/>
                             {agentMode && <span className="agent-mode-chip">Агент · калькулятор{conversationProjectId !== null ? " и поиск при подключённой папке" : ""}</span>}
                             {modelSource === "simpleclaw" && operationErrors("catalog")}
                             <details className="model-details">
@@ -1664,7 +1652,8 @@ export default function App() {
                     afterActions={<>
                     {operationErrors("send")}
                     {!settingsOpen && operationErrors("connection")}
-                    {(!contextPreview || previewSignature !== contextSignature()) && <p className="composer-route">{modelSource === "ollama" ? "Локально · Ollama" : modelId === "local-mock" ? "Тест · без сети" : "SimpleClaw · платный API"} · {modelId}</p>}
+                    {!modelId && <p role="status">Выберите модель для проверки состава запроса.</p>}
+                    {modelId && (!contextPreview || previewSignature !== contextSignature()) && <p className="composer-route">{modelSource === "ollama" ? "Локально · Ollama" : modelId === "local-mock" ? "Тест · без сети" : "SimpleClaw · платный API"} · {modelId}</p>}
                     {hasImage && !imageModelSupported && <p role="alert">{modelSource === "ollama" ? "Изображения в Ollama пока не поддерживаются. Удалите изображение из запроса." : "Изображения поддерживаются только для gpt-6-luna по документации SimpleClaw. Выберите эту модель или удалите изображение."}</p>}
                     {modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved && <p role="alert">Подключите API-ключ. <Button type="button" onClick={() => setSettingsOpen(true)}>Настройки подключения</Button></p>}
 
@@ -1805,23 +1794,6 @@ export default function App() {
                             onClick={() => void restoreBackup()}>Восстановить</Button>
                 </section>
 
-                <details className="synthetic-task-panel">
-                    <summary>Тестовый режим: многошаговая демонстрация</summary>
-                    {operationErrors("agent", ["startSyntheticTask", "decideSyntheticStep", "syntheticTasks"])}
-                    <p>Синтетические шаги работают только в SQLite. Здесь нет сетевых запросов, файловых команд или внешних инструментов.</p>
-                    <button type="button" className="secondary-button" onClick={() => void startSyntheticTask()}>Создать демонстрацию</button>
-                    {syntheticTasks.map((task) => <article className="synthetic-task" key={task.id}>
-                        <h2>{task.title} · {task.status === "awaiting_approval" ? "ожидает решения" : task.status === "completed" ? "завершена" : "отклонена"}</h2>
-                        {task.steps.map((step) => <div className="synthetic-task-step" key={step.id}>
-                            <p>{step.ordinal + 1}. {step.action} · {step.decision === "pending" ? "ожидает разрешения" : step.decision === "approved" ? "разрешено" : "отклонено"}</p>
-                            {step.result && <p>{step.result}</p>}
-                            {step.decision === "pending" && <div className="actions">
-                                <button type="button" onClick={() => void decideSyntheticStep(task.id, step.id, "approve")}>Разрешить и выполнить</button>
-                                <button type="button" className="secondary-button" onClick={() => void decideSyntheticStep(task.id, step.id, "deny")}>Отклонить</button>
-                            </div>}
-                        </div>)}
-                    </article>)}
-                </details>
                 </DialogContent>
             </Dialog>
         </main>

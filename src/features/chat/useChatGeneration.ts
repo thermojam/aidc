@@ -102,6 +102,7 @@ export function useChatGeneration({conversationId, activeConversation, currentMo
         const attempt = history.attempts.find((item) => item.assistant_id === assistantId);
         if (!attempt) return;
         const target = retryTarget(attempt, history.contexts.find((item) => item.assistant_id === assistantId)?.context.model_source);
+        if (!target) return;
         if (target.source === "simpleclaw" && target.model !== "local-mock" && !await confirmAction("Повторить платный запрос? Предыдущий запрос мог быть принят и списан. Расход при обрыве неизвестен.")) return;
         setRetryError(null);
         await runGeneration(target.command, {assistantId, modelId: target.model}, undefined, target.source);
