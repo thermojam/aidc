@@ -1127,14 +1127,13 @@ export default function App() {
     }
 
     const paletteCommands = [
-        {id: "new", label: "Новая беседа", shortcut: "⌘N / Ctrl+N"},
+        ...(!busy && !dropLoading ? [{id: "new", label: "Новая беседа", shortcut: "⌘N / Ctrl+N"}] : []),
         {id: "search", label: "Найти беседу"},
-        {id: "context", label: "Проверить контекст"},
-        {id: "navigation", label: "Показать или скрыть навигацию", shortcut: "⌘B / Ctrl+B"},
         {id: "settings", label: "Настройки", shortcut: "⌘, / Ctrl+,"},
-        {id: "attach", label: "Прикрепить текстовый файл"},
-        {id: "attach-image", label: "Прикрепить изображение"},
-        {id: "artifact", label: "Открыть последний результат"},
+        {id: "navigation", label: "Показать или скрыть навигацию", shortcut: "⌘B / Ctrl+B"},
+        ...(!busy && !dropLoading && !contextChecking && modelId && prompt.trim() ? [{id: "context", label: "Проверить контекст"}] : []),
+        ...(!busy && !dropLoading ? [{id: "attach", label: "Прикрепить текстовый файл"}, {id: "attach-image", label: "Прикрепить изображение"}] : []),
+        ...(history.artifacts.length ? [{id: "artifact", label: "Открыть последний результат"}] : []),
     ].filter((command) => command.label.toLocaleLowerCase().includes(paletteQuery.trim().toLocaleLowerCase())).slice(0, paletteQuery.trim() ? undefined : 3);
     const paletteConversations = paletteQuery.trim() ? (paletteMatches.query === paletteQuery.trim() ? paletteMatches.items : []) : recentIds.map((id) => conversations.find((item) => item.id === id && !item.archived)).filter((item): item is Conversation => !!item).slice(0, 10);
     const paletteProjects = paletteQuery.trim() ? projects.filter((item) => !item.archived && item.title.toLocaleLowerCase().includes(paletteQuery.trim().toLocaleLowerCase())) : [];
@@ -1708,7 +1707,6 @@ export default function App() {
                     {paletteProjects.map((item) => <button key={`project-${item.id}`} type="button" className="secondary-button"
                         onKeyDown={paletteResultKeyDown} onClick={() => { closePalette(); setConversationSearch(""); setSearchMatches(null); setProjectFilter(item.id); setTasksView(false); navigation.setOpen(true); }}>Проект · {item.title}</button>)}
                     {paletteCommands.map((command) => <button key={command.id} type="button" className="secondary-button"
-                        disabled={busy && ["new", "context", "attach", "attach-image"].includes(command.id)}
                         onKeyDown={paletteResultKeyDown}
                         onClick={() => { closePalette(); requestAnimationFrame(() => runCommand(command.id)); }}>{command.label}{command.shortcut && <span>{command.shortcut}</span>}</button>)}
                     {!paletteCommands.length && !paletteConversations.length && !paletteProjects.length && <p>Ничего не найдено.</p>}
