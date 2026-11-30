@@ -119,12 +119,12 @@ export default function ProjectSidebar(props: Props) {
                         <label>Переместить в проект<select aria-label="Переместить беседу" disabled={props.busy || target.item.archived} value={target.item.project_id ?? 0} onChange={(event) => { props.onMove(target.item.id, Number(event.target.value) || null); setTarget(null); }}>
                             <option value={0}>Без проекта</option>{activeProjects.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
                         </select></label>
-                        <Button type="button" disabled={props.busy} onClick={() => { props.onArchive(target.item); setTarget(null); }}>{target.item.archived ? "Восстановить" : "Архивировать"}</Button>
+                        <Button type="button" disabled={props.busy} onClick={() => { menuTrigger.current = null; props.onArchive(target.item); setTarget(null); }}>{target.item.archived ? "Восстановить" : "Архивировать"}</Button>
                     </> : target.kind === "project" ? <>
                         <label>Группа проекта<select aria-label="Переместить проект" value={target.item.group_id ?? 0} onChange={(event) => { props.onMoveProject(target.item.id, Number(event.target.value) || null); setTarget(null); }}>
                             <option value={0}>Без группы</option>{props.groups.map((group) => <option key={group.id} value={group.id}>{group.title}</option>)}
                         </select></label>
-                        <Button type="button" disabled={props.busy} onClick={() => { props.onArchiveProject(target.item); setTarget(null); }}>{target.item.archived ? "Восстановить" : "Архивировать"}</Button>
+                        <Button type="button" disabled={props.busy} onClick={() => { menuTrigger.current = null; props.onArchiveProject(target.item); setTarget(null); }}>{target.item.archived ? "Восстановить" : "Архивировать"}</Button>
                     </> : <Button type="button" onClick={() => { props.onDeleteGroup(target.item); setTarget(null); }}>Удалить группу</Button>}
                 </>}
                 <Button type="button" onClick={() => setTarget(null)}>Закрыть</Button>
