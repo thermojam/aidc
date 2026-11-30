@@ -882,7 +882,7 @@ export default function App() {
             await invoke("save_key", {key});
             setKey("");
             setKeySaved(true);
-            clear("saveKey", "Ключ сохранён");
+            clear("saveKey", "Ключ сохранён. Его действительность ещё не проверена.");
         } catch (reason) { report("saveKey", reason); }
     }
 
@@ -1812,7 +1812,7 @@ export default function App() {
                 {settingsSection === "connection" && <section className="settings-section" aria-labelledby="connection-title">
                     <h3 id="connection-title">Подключение</h3>
                     {operationErrors("connection")}
-                    <p>Сохранение ключа не проверяет соединение с SimpleClaw.</p>
+                    <p>Ключ начинается с sc_. Сохранение не проверяет его действительность и соединение с SimpleClaw.</p>
                     <label htmlFor="api-key">Ключ SimpleClaw · {keySaved ? "сохранён" : "не сохранён"}</label>
                     <input id="api-key" type="password" value={key} autoComplete="off"
                            onChange={(event) => setKey(event.target.value)} placeholder="Введите ключ"/>
