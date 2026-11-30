@@ -27,8 +27,8 @@ export default function ModelPicker({models, categories, value, source, ollamaMo
         } catch { return []; }
     });
     const selected = models.find((model) => model.id === value);
-    const choices = [{id: "local-mock", name: "Локальный тест", protocols: [], input_rubles_per_million: null, output_rubles_per_million: null}, ...models.filter((model) => !model.protocols.length || model.protocols.includes("chat_completions"))]
-        .filter((model) => `${model.name} ${model.id} ${model.id === "local-mock" ? "без сети" : "SimpleClaw"}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
+    const choices = models.filter((model) => model.id !== "local-mock" && (!model.protocols.length || model.protocols.includes("chat_completions")))
+        .filter((model) => `${model.name} ${model.id} SimpleClaw`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
             && (!category || (categories.find((item) => item.model_id === model.id)?.category ?? "other") === category))
         .sort((a, b) => Number(favorites.includes(b.id)) - Number(favorites.includes(a.id)));
 
@@ -52,7 +52,7 @@ export default function ModelPicker({models, categories, value, source, ollamaMo
         if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault();
     }}>
             <div className="model-picker-heading"><strong>Выбор модели</strong><button type="button" onClick={close}>Закрыть</button></div>
-            <div><button type="button" aria-pressed={viewSource === "simpleclaw"} onClick={() => setViewSource("simpleclaw")}>SimpleClaw и тест</button> {/Mac/.test(navigator.platform) && <button type="button" aria-pressed={viewSource === "ollama"} onClick={() => { setViewSource("ollama"); onRefreshOllama(); }}>Локально · Ollama</button>}</div>
+            <div><button type="button" aria-pressed={viewSource === "simpleclaw"} onClick={() => setViewSource("simpleclaw")}>SimpleClaw</button> {/Mac/.test(navigator.platform) && <button type="button" aria-pressed={viewSource === "ollama"} onClick={() => { setViewSource("ollama"); onRefreshOllama(); }}>Локально · Ollama</button>}</div>
             <label htmlFor={`${id}-search`}>Поиск по имени или ID</label>
             <input ref={search} id={`${id}-search`} value={query} onChange={(event) => setQuery(event.target.value)}/>
             {viewSource === "ollama" ? <div className="model-picker-results" aria-label="Локальные модели">
@@ -75,9 +75,9 @@ export default function ModelPicker({models, categories, value, source, ollamaMo
                     <button type="button" className="secondary-button model-picker-choice" disabled={disabled} aria-pressed={source === "simpleclaw" && value === model.id}
                             onClick={() => { onChange(model.id, "simpleclaw"); close(); }}>
                         <strong>{model.name}</strong><span>{model.id}</span>
-                        <span>{model.id === "local-mock" ? "Без сети" : "API: SimpleClaw · провайдер модели неизвестен"}</span>
-                        <span>{model.id === "local-mock" ? "Локальная демонстрация" : `Доступна для выбора · свойства не подтверждены · ${labels[categories.find((item) => item.model_id === model.id)?.category ?? "other"]}`}</span>
-                        {model.id !== "local-mock" && <span>Вход: {model.input_rubles_per_million ?? "неизвестно"}; выход: {model.output_rubles_per_million ?? "неизвестно"} ₽/млн токенов</span>}
+                        <span>API: SimpleClaw · провайдер модели неизвестен</span>
+                        <span>Доступна для выбора · свойства не подтверждены · {labels[categories.find((item) => item.model_id === model.id)?.category ?? "other"]}</span>
+                        <span>Вход: {model.input_rubles_per_million ?? "неизвестно"}; выход: {model.output_rubles_per_million ?? "неизвестно"} ₽/млн токенов</span>
                     </button>
                     <button type="button" className="secondary-button" aria-pressed={favorites.includes(model.id)} aria-label={`Избранное: ${model.name}`}
                             onClick={() => toggleFavorite(model.id)}>{favorites.includes(model.id) ? "★" : "☆"}</button>
@@ -88,9 +88,9 @@ export default function ModelPicker({models, categories, value, source, ollamaMo
 
     return <>
         <button ref={trigger} type="button" className="secondary-button model-picker-trigger" disabled={disabled} popoverTarget={nativePopover ? id : undefined} onClick={() => { if (source === "ollama") onRefreshOllama(); if (!nativePopover) setOpen(true); }}
-                title={source === "ollama" ? `${value} · Локально · Ollama` : value === "local-mock" ? "Локальный тест · без сети" : `${selected?.name ?? value} · ${value}`}
-                aria-label={`Модель: ${source === "ollama" ? `${value} · Локально · Ollama` : value === "local-mock" ? "Локальный тест · без сети" : selected?.name ?? value}`}>
-            {source === "ollama" ? `${value} · Ollama` : value === "local-mock" ? "Локальный тест · без сети" : selected?.name ?? value}
+                title={source === "ollama" && value ? `${value} · Локально · Ollama` : `${selected?.name ?? (value || "Выберите модель")} · ${value}`}
+                aria-label={`Модель: ${source === "ollama" && value ? `${value} · Локально · Ollama` : selected?.name ?? (value || "Выберите модель")}`}>
+            {source === "ollama" && value ? `${value} · Ollama` : selected?.name ?? (value || "Выберите модель")}
         </button>
         {nativePopover ? <div ref={panel} id={id} popover="auto" className="model-picker" role={open ? "dialog" : undefined} aria-label="Выбор модели"
              onToggle={() => { const visible = panel.current?.matches(":popover-open") ?? false; setOpen(visible); if (visible) search.current?.focus(); }}>{content}</div> :

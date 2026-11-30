@@ -163,24 +163,6 @@ struct AgentSkill {
 }
 
 #[derive(Serialize)]
-struct AgentTaskStep {
-    id: i64,
-    ordinal: i64,
-    action: String,
-    decision: String,
-    result: Option<String>,
-}
-
-#[derive(Serialize)]
-struct AgentTask {
-    id: i64,
-    title: String,
-    status: String,
-    created_at: i64,
-    steps: Vec<AgentTaskStep>,
-}
-
-#[derive(Serialize)]
 struct ScheduledAgentTask {
     id: i64,
     conversation_id: i64,
@@ -506,14 +488,10 @@ fn save_response_style(db: &Connection, style: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 const DEMO_ACTIONS: [&str; 3] = ["Подготовить план", "Сверить критерии задачи", "Составить локальный итог"];
 
-#[tauri::command]
-fn start_synthetic_task(state: State<'_, AppState>) -> Result<i64, String> {
-    let mut db = state.db.lock().map_err(|_| "База занята")?;
-    start_synthetic_task_in_db(&mut db)
-}
-
+#[cfg(test)]
 fn start_synthetic_task_in_db(db: &mut Connection) -> Result<i64, String> {
     let tx = db.transaction().map_err(|_| "Не удалось создать задачу")?;
     tx.execute("INSERT INTO agent_tasks(title, status) VALUES('Демо: подготовка результата', 'awaiting_approval')", [])
@@ -524,29 +502,12 @@ fn start_synthetic_task_in_db(db: &mut Connection) -> Result<i64, String> {
     Ok(id)
 }
 
+#[cfg(test)]
 fn insert_pending_agent_step(db: &Connection, task_id: i64, ordinal: usize) -> Result<(), String> {
     db.execute("INSERT INTO agent_task_steps(task_id, ordinal, action, decision) VALUES(?1, ?2, ?3, 'pending')",
         params![task_id, ordinal as i64, DEMO_ACTIONS[ordinal]])
         .map_err(|_| "Не удалось сохранить шаг задачи")?;
     Ok(())
-}
-
-#[tauri::command]
-fn list_synthetic_tasks(state: State<'_, AppState>) -> Result<Vec<AgentTask>, String> {
-    let db = state.db.lock().map_err(|_| "База занята")?;
-    let mut tasks = db.prepare("SELECT id, title, status, created_at FROM agent_tasks ORDER BY id DESC")
-        .map_err(|_| "Не удалось прочитать задачи")?;
-    let rows = tasks.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?)))
-        .map_err(|_| "Не удалось прочитать задачи")?;
-    rows.map(|row| {
-        let (id, title, status, created_at) = row.map_err(|_| "Не удалось прочитать задачу")?;
-        let mut steps = db.prepare("SELECT id, ordinal, action, decision, result FROM agent_task_steps WHERE task_id=?1 ORDER BY ordinal")
-            .map_err(|_| "Не удалось прочитать шаги")?;
-        let steps = steps.query_map([id], |row| Ok(AgentTaskStep { id: row.get(0)?, ordinal: row.get(1)?, action: row.get(2)?, decision: row.get(3)?, result: row.get(4)? }))
-            .map_err(|_| "Не удалось прочитать шаги")?
-            .collect::<rusqlite::Result<Vec<_>>>().map_err(|_| "Не удалось прочитать шаги")?;
-        Ok(AgentTask { id, title, status, created_at, steps })
-    }).collect()
 }
 
 #[tauri::command]
@@ -690,12 +651,7 @@ fn get_scheduled_agent_result_in_db(db: &Connection, run_id: i64) -> Result<Sche
         })).map_err(|_| "Готовый результат не найден".into())
 }
 
-#[tauri::command]
-fn approve_synthetic_step(task_id: i64, step_id: i64, state: State<'_, AppState>) -> Result<(), String> {
-    let mut db = state.db.lock().map_err(|_| "База занята")?;
-    approve_synthetic_step_in_db(&mut db, task_id, step_id)
-}
-
+#[cfg(test)]
 fn approve_synthetic_step_in_db(db: &mut Connection, task_id: i64, step_id: i64) -> Result<(), String> {
     let tx = db.transaction().map_err(|_| "Не удалось принять шаг")?;
     let ordinal: i64 = tx.query_row("SELECT ordinal FROM agent_task_steps WHERE id=?1 AND task_id=?2 AND decision='pending'", params![step_id, task_id], |row| row.get(0))
@@ -713,12 +669,7 @@ fn approve_synthetic_step_in_db(db: &mut Connection, task_id: i64, step_id: i64)
     Ok(())
 }
 
-#[tauri::command]
-fn deny_synthetic_step(task_id: i64, step_id: i64, state: State<'_, AppState>) -> Result<(), String> {
-    let mut db = state.db.lock().map_err(|_| "База занята")?;
-    deny_synthetic_step_in_db(&mut db, task_id, step_id)
-}
-
+#[cfg(test)]
 fn deny_synthetic_step_in_db(db: &mut Connection, task_id: i64, step_id: i64) -> Result<(), String> {
     let tx = db.transaction().map_err(|_| "Не удалось отклонить шаг")?;
     let changed = tx.execute("UPDATE agent_task_steps SET decision='denied', result='Отклонено пользователем; действие не запускалось.', decided_at=unixepoch()
@@ -2284,6 +2235,7 @@ fn create_attempt_for_model(db: &mut Connection, prompt: &str, attachments: &[&P
     create_attempt_for_conversation(db, 1, prompt, attachments, model_id)
 }
 
+#[cfg(test)]
 fn create_attempt_for_conversation(db: &mut Connection, conversation_id: i64, prompt: &str, attachments: &[&PendingAttachment], model_id: &str) -> rusqlite::Result<i64> {
     create_attempt_for_conversation_with_agent_skill(db, conversation_id, prompt, attachments, model_id, false, None)
 }
@@ -2681,6 +2633,7 @@ impl SseParser {
     }
 }
 
+#[cfg(test)]
 fn mock_stream(prompt: &str) -> Vec<u8> {
     let answer = format!("Локальный тестовый ответ на: {prompt}");
     let mut bytes = Vec::new();
@@ -2692,6 +2645,7 @@ fn mock_stream(prompt: &str) -> Vec<u8> {
     bytes
 }
 
+#[cfg(test)]
 fn run_stream(db: Db, active: Arc<Mutex<Option<(i64, Arc<AtomicBool>)>>>, cancel: Arc<AtomicBool>, attempt_id: i64, bytes: Vec<u8>, on_event: Channel<StreamEvent>) {
     let mut parser = SseParser::default();
     let mut seq = 0;
@@ -2742,21 +2696,7 @@ fn run_stream(db: Db, active: Arc<Mutex<Option<(i64, Arc<AtomicBool>)>>>, cancel
     }
 }
 
-#[tauri::command]
-fn start_mock_generation(conversation_id: i64, prompt: String, attachment_ids: Vec<i64>, project_material_ids: Vec<i64>, model_id: String, confirmation_id: Option<String>, on_event: Channel<StreamEvent>, state: State<'_, AppState>) -> Result<i64, String> {
-    let prompt = prompt.trim();
-    if prompt.is_empty() || prompt.chars().count() > 2000 {
-        return Err("Введите от 1 до 2000 символов".into());
-    }
-    start_mock(&state, on_event, conversation_id, Some(prompt), None, &attachment_ids, &project_material_ids, &model_id, confirmation_id.as_deref())
-}
-
-#[tauri::command]
-fn retry_mock_generation(conversation_id: i64, assistant_id: i64, model_id: String, on_event: Channel<StreamEvent>, state: State<'_, AppState>) -> Result<i64, String> {
-    if model_id != "local-mock" { return Err("Для тестового повтора нужна тестовая модель".into()); }
-    start_mock(&state, on_event, conversation_id, None, Some(assistant_id), &[], &[], &model_id, None)
-}
-
+#[cfg(test)]
 fn start_mock(state: &AppState, on_event: Channel<StreamEvent>, conversation_id: i64, prompt: Option<&str>, retry_id: Option<i64>, attachment_ids: &[i64], project_material_ids: &[i64], model_id: &str, confirmation_id: Option<&str>) -> Result<i64, String> {
     let mut active = state.active.lock().map_err(|e| e.to_string())?;
     if active.is_some() {
@@ -3076,15 +3016,13 @@ fn retry_generation(conversation_id: i64, assistant_id: i64, model_id: String, o
 
 fn retry_from_original(state: &AppState, on_event: Channel<StreamEvent>, conversation_id: i64, assistant_id: i64, ollama_url: &str) -> Result<i64, String> {
     let (source, model): (String, String) = state.db.lock().map_err(|_| "База занята")?.query_row(
-        "SELECT coalesce(json_extract(context_json, '$.model_source'), 'simpleclaw'), coalesce(model_id, 'local-mock') FROM attempts WHERE assistant_id=?1 AND conversation_id=?2",
+        "SELECT coalesce(json_extract(context_json, '$.model_source'), 'unknown'), coalesce(model_id, '') FROM attempts WHERE assistant_id=?1 AND conversation_id=?2",
         params![assistant_id, conversation_id], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(|_| "Ответ для повтора не найден")?;
+    if model.is_empty() { return Err("Создайте черновик и выберите модель".into()); }
     if source == "simpleclaw" {
-        return if model == "local-mock" {
-            start_mock(state, on_event, conversation_id, None, Some(assistant_id), &[], &[], &model, None)
-        } else {
-            start_remote(state, on_event, conversation_id, None, Some(assistant_id), &[], &[], &model, false, None, None)
-        };
+        if model == "local-mock" { return Err("Создайте черновик и выберите модель".into()); }
+        return start_remote(state, on_event, conversation_id, None, Some(assistant_id), &[], &[], &model, false, None, None);
     }
     if source != "ollama" || !cfg!(target_os = "macos") { return Err("Источник повтора недоступен".into()); }
     let mut active = state.active.lock().map_err(|_| "Запрос занят")?;
@@ -3190,7 +3128,7 @@ pub fn run() {
                 };
             }
         })
-        .invoke_handler(tauri::generate_handler![list_history, list_conversations, search_conversations, set_conversation_pinned, list_projects, list_project_groups, create_project_group, rename_project_group, delete_project_group, move_project_to_group, create_project, rename_project, archive_project, move_conversation, list_project_materials, preview_project_material, save_project_material, choose_project_folder, list_project_folder, preview_project_file, save_project_folder_material, create_conversation, rename_conversation, archive_conversation, start_mock_generation, retry_mock_generation, start_ollama_generation, start_generation, retry_generation, select_branch, stop_generation, save_key, delete_key, key_status, create_backup, list_backups, restore_backup, pick_text_attachment, pick_image_attachment, accept_dropped_files, capture_window_snapshot, add_captured_snapshot, remove_text_attachment, list_models, list_ollama_models, list_model_categories, set_model_category, refresh_models, preview_context, get_response_style, set_response_style, start_synthetic_task, list_synthetic_tasks, approve_synthetic_step, deny_synthetic_step, list_scheduled_agent_tasks, create_scheduled_agent_task, stop_scheduled_agent_task, prepare_scheduled_agent_task, list_scheduled_agent_runs, mark_scheduled_agent_run_notified, get_scheduled_agent_result, get_agent_board, add_agent_plan_step, complete_agent_plan_step, add_agent_queue_item, add_agent_steering_note, mark_agent_input_submitted, get_agent_skill, set_agent_skill, generate_image, save_generated_image, transcribe_audio, create_artifact, export_artifact])
+        .invoke_handler(tauri::generate_handler![list_history, list_conversations, search_conversations, set_conversation_pinned, list_projects, list_project_groups, create_project_group, rename_project_group, delete_project_group, move_project_to_group, create_project, rename_project, archive_project, move_conversation, list_project_materials, preview_project_material, save_project_material, choose_project_folder, list_project_folder, preview_project_file, save_project_folder_material, create_conversation, rename_conversation, archive_conversation, start_ollama_generation, start_generation, retry_generation, select_branch, stop_generation, save_key, delete_key, key_status, create_backup, list_backups, restore_backup, pick_text_attachment, pick_image_attachment, accept_dropped_files, capture_window_snapshot, add_captured_snapshot, remove_text_attachment, list_models, list_ollama_models, list_model_categories, set_model_category, refresh_models, preview_context, get_response_style, set_response_style, list_scheduled_agent_tasks, create_scheduled_agent_task, stop_scheduled_agent_task, prepare_scheduled_agent_task, list_scheduled_agent_runs, mark_scheduled_agent_run_notified, get_scheduled_agent_result, get_agent_board, add_agent_plan_step, complete_agent_plan_step, add_agent_queue_item, add_agent_steering_note, mark_agent_input_submitted, get_agent_skill, set_agent_skill, generate_image, save_generated_image, transcribe_audio, create_artifact, export_artifact])
         .run(tauri::generate_context!())
         .expect("Tauri app failed");
 }

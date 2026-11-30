@@ -9,15 +9,15 @@ test("source keeps matching model names out of SimpleClaw for send and retry", (
     }
     assert.equal(generationCommand("simpleclaw", "same:latest", false), "start_generation");
     assert.equal(generationCommand("simpleclaw", "same:latest", true), "retry_generation");
-    assert.equal(generationCommand("simpleclaw", "local-mock", false), "start_mock_generation");
-    assert.equal(generationCommand("simpleclaw", "local-mock", true), "retry_mock_generation");
+    assert.equal(generationCommand("simpleclaw", "local-mock", false), null);
+    assert.equal(generationCommand("simpleclaw", "local-mock", true), null);
 });
 
 test("retry target uses the saved source and model", () => {
     const saved = {model_id: "same:latest"};
     assert.deepEqual(retryTarget(saved, "ollama"), {source: "ollama", model: "same:latest", command: "retry_generation"});
     assert.deepEqual(retryTarget(saved, "simpleclaw"), {source: "simpleclaw", model: "same:latest", command: "retry_generation"});
-    assert.deepEqual(retryTarget({model_id: null}, undefined), {source: "simpleclaw", model: "local-mock", command: "retry_mock_generation"});
+    assert.equal(retryTarget({model_id: null}, undefined), null);
 });
 
 test("answer details identify mock attempts independently of the stored cloud source", () => {
