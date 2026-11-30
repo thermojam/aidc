@@ -1921,6 +1921,9 @@ fn save_key_for(entry: &keyring::Entry, key: &str) -> Result<(), String> {
     if key.trim().is_empty() {
         return Err("Введите ключ".into());
     }
+    if !key.starts_with("sc_") || key.len() == 3 || key.chars().any(char::is_whitespace) {
+        return Err("Ключ SimpleClaw должен начинаться с sc_, содержать значение после префикса и не содержать пробелов".into());
+    }
     entry.set_password(key).map_err(|_| "Не удалось сохранить ключ".into())
 }
 
@@ -4521,10 +4524,17 @@ mod tests {
     fn key_commands_report_only_presence_and_support_replace_and_delete() {
         let entry = keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
         assert!(!key_status_for(&entry).unwrap());
-        save_key_for(&entry, "synthetic-first").unwrap();
+        assert!(save_key_for(&entry, "qa-synthetic-key").is_err());
+        assert!(save_key_for(&entry, "sc_").is_err());
+        assert!(save_key_for(&entry, "sc_ ").is_err());
+        assert!(save_key_for(&entry, "sc_valid\n").is_err());
+        assert!(!key_status_for(&entry).unwrap());
+        save_key_for(&entry, "sc_synthetic-first").unwrap();
         assert!(key_status_for(&entry).unwrap());
-        save_key_for(&entry, "synthetic-second").unwrap();
-        assert_eq!(entry.get_password().unwrap(), "synthetic-second");
+        assert!(save_key_for(&entry, "invalid").is_err());
+        assert_eq!(entry.get_password().unwrap(), "sc_synthetic-first");
+        save_key_for(&entry, "sc_synthetic-second").unwrap();
+        assert_eq!(entry.get_password().unwrap(), "sc_synthetic-second");
         delete_key_for(&entry).unwrap();
         assert!(!key_status_for(&entry).unwrap());
     }
@@ -4537,10 +4547,10 @@ mod tests {
         let entry = keyring::Entry::new(&service, "synthetic-test").unwrap();
         delete_key_for(&entry).unwrap();
         assert!(!key_status_for(&entry).unwrap());
-        save_key_for(&entry, "synthetic-first").unwrap();
+        save_key_for(&entry, "sc_synthetic-first").unwrap();
         assert!(key_status_for(&entry).unwrap());
-        save_key_for(&entry, "synthetic-second").unwrap();
-        assert_eq!(entry.get_password().unwrap(), "synthetic-second");
+        save_key_for(&entry, "sc_synthetic-second").unwrap();
+        assert_eq!(entry.get_password().unwrap(), "sc_synthetic-second");
         delete_key_for(&entry).unwrap();
         assert!(!key_status_for(&entry).unwrap());
     }

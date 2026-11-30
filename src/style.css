@@ -868,6 +868,20 @@ input::placeholder, textarea::placeholder {
     border-radius: 6px;
 }
 
+.settings-content { width: min(720px, calc(100% - 32px)); }
+.settings-layout { display: grid; grid-template-columns: 190px minmax(0, 1fr); }
+.settings-nav { align-content: start; border-right: 1px solid var(--border); }
+.settings-back { display: none; }
+.settings-pane { min-width: 0; }
+.project-picker { display: grid; gap: 4px; max-height: 180px; overflow: auto; }
+.project-picker label { display: grid; gap: 4px; }
+.project-picker input { min-width: 0; color: var(--text); background: var(--field); border: 1px solid var(--control-border); }
+@media (max-width: 700px) {
+    .settings-layout { display: block; }
+    .settings-detail .settings-nav, .settings-list .settings-pane { display: none; }
+    .settings-back { display: grid; }
+}
+
 .settings-content > [role="alert"] {
     padding: 16px;
 }
@@ -997,6 +1011,11 @@ summary:focus-visible {
 
 /* Keep the working conversation mounted while browsing project materials. */
 .conversation-view { display: grid; flex: 1; min-height: 0; container-type: size; grid-template-rows: minmax(0, 1fr) auto auto; }
+.conversation-view.conversation-empty { grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr); }
+.conversation-empty .history { display: flex; flex-direction: column; justify-content: end; }
+.conversation-empty .history-content { width: 100%; }
+.conversation-empty .empty-state { margin-top: 0; }
+.conversation-empty .composer { align-self: start; }
 .conversation-view[hidden] { display: none; }
 .project-materials > * + * { margin-top: 16px; }
 .project-materials h2, .project-materials h3 { margin-bottom: 0; }

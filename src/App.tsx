@@ -117,6 +117,14 @@ export default function App() {
         attempts: []
     });
     const [prompt, setPrompt] = useState("");
+    const currentPrompt = useRef(prompt);
+    currentPrompt.current = prompt;
+    const projectDrafts = useRef<Record<string, string>>({});
+    const [transferDraft, setTransferDraft] = useState<{projectId: number | null; text: string} | null>(null);
+    const [projectQuery, setProjectQuery] = useState("");
+    const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+    const [movingProject, setMovingProject] = useState(false);
+    const movingProjectRef = useRef(false);
     const [createConversationConfirm, setCreateConversationConfirm] = useState(false);
     const [confirmationMessage, setConfirmationMessage] = useState<string | null>(null);
     const confirmationResolve = useRef<((confirmed: boolean) => void) | null>(null);
@@ -199,6 +207,8 @@ export default function App() {
     const [previewSignature, setPreviewSignature] = useState("");
     const [selectedArtifactId, setSelectedArtifactId] = useState<number | null>(null);
     const [settingsOpen, setSettingsOpen] = useState(false);
+    const [settingsSection, setSettingsSection] = useState<"connection" | "appearance" | "response" | "data" | null>(null);
+    const settingsFirstSection = useRef<HTMLButtonElement>(null);
     const [paletteOpen, setPaletteOpen] = useState(false);
     const [paletteQuery, setPaletteQuery] = useState("");
     const [paletteMatches, setPaletteMatches] = useState<{query: string; items: Conversation[]}>({query: "", items: []});
@@ -323,6 +333,11 @@ export default function App() {
 
     function closeSettings() {
         setSettingsOpen(false);
+    }
+
+    function openConnectionSettings() {
+        setSettingsSection("connection");
+        setSettingsOpen(true);
     }
 
     async function reload(id = conversationId) {
@@ -542,16 +557,19 @@ export default function App() {
     }, [conversationId]);
 
     async function switchConversation(id: number, discardConfirmed = false) {
-        if (busy || dropBusy.current) return false;
+        if (busy || movingProjectRef.current || dropBusy.current) return false;
         if (id === conversationId) { if (navigation.modal) navigation.setOpen(false); return true; }
-        if (!discardConfirmed && (prompt.trim() || pendingAttachments.length || capturedSnapshot || planDraft.trim() || queueDraft.trim() || steeringDraft.trim()) && !await confirmAction("Перейти в другую беседу? Черновик, несохранённые записи плана и выбранные файлы будут убраны.")) return false;
+        if (!discardConfirmed && (pendingAttachments.length || capturedSnapshot || planDraft.trim() || queueDraft.trim() || steeringDraft.trim()) && !await confirmAction("Перейти в другую беседу? Несохранённые записи плана и выбранные файлы будут убраны.")) return false;
         const request = ++navigationRequest.current;
         try {
             for (const attachment of pendingAttachments) await invoke("remove_text_attachment", {id: attachment.id});
             if (request !== navigationRequest.current) return false;
             setPendingAttachments([]);
             setDropResults([]);
-            setPrompt("");
+            projectDrafts.current[`${conversationId}:${conversationProjectId ?? 0}`] = currentPrompt.current;
+            const targetProject = conversations.find((item) => item.id === id)?.project_id ?? 0;
+            setPrompt(projectDrafts.current[`${id}:${targetProject}`] ?? "");
+            setTransferDraft(null);
             setScheduledDraft(null);
             discardSnapshot();
             setBoardInputSource(null);
@@ -578,7 +596,7 @@ export default function App() {
     }
 
     async function createConversation(draftForConfirmation = prompt, confirmed = false) {
-        if (busy || dropBusy.current) return;
+        if (busy || movingProjectRef.current || dropBusy.current) return;
         if (!confirmed && (draftForConfirmation.trim() || pendingAttachments.length || capturedSnapshot || planDraft.trim() || queueDraft.trim() || steeringDraft.trim())) { setCreateConversationConfirm(true); return; }
         try {
             const id = await invoke<number>("create_conversation");
@@ -627,7 +645,7 @@ export default function App() {
     async function archiveConversation(item: Conversation) {
         if (busy) return;
         if (item.id === conversationId && !item.archived && (prompt.trim() || pendingAttachments.length || capturedSnapshot || planDraft.trim() || queueDraft.trim() || steeringDraft.trim())
-            && !await confirmAction("Архивировать беседу? Черновик, несохранённые записи плана и выбранные файлы будут убраны.")) return;
+            && !await confirmAction("Архивировать беседу? Текст черновика сохранится до закрытия приложения. Несохранённые записи плана и выбранные файлы будут убраны.")) return;
         try {
             await invoke("archive_conversation", {conversationId: item.id, archived: !item.archived});
             const items = await refreshConversations();
@@ -687,13 +705,33 @@ export default function App() {
     }
 
     async function moveConversation(projectId: number | null, id = conversationId) {
-        if (busy) return;
+        if (busy || movingProjectRef.current) return;
+        if (id === conversationId && (pendingAttachments.length || capturedSnapshot || selectedMaterialIds.length)) {
+            report("moveConversation", "Перед сменой проекта уберите вложения, снимок и выбранные материалы из запроса.");
+            return;
+        }
+        movingProjectRef.current = true;
+        setMovingProject(true);
+        contextRequest.current++;
+        setContextPreview(null);
         try {
             await invoke("move_conversation", {conversationId: id, projectId});
+            if (id === conversationId && projectId !== conversationProjectId) {
+                const previousPrompt = currentPrompt.current;
+                const oldKey = `${id}:${conversationProjectId ?? 0}`;
+                const newKey = `${id}:${projectId ?? 0}`;
+                projectDrafts.current[oldKey] = previousPrompt;
+                setPrompt(projectDrafts.current[newKey] ?? "");
+                setTransferDraft(previousPrompt.trim() ? {projectId: conversationProjectId, text: previousPrompt} : null);
+                setBoardInputSource(null);
+                setContextPreview(null);
+            }
             await refreshConversations();
             if (id === conversationId) setProjectFilter(projectId ?? 0);
+            setProjectPickerOpen(false);
             clear("moveConversation");
         } catch (reason) { report("moveConversation", reason); }
+        finally { movingProjectRef.current = false; setMovingProject(false); }
     }
 
     async function openMaterials() {
@@ -802,9 +840,12 @@ export default function App() {
     }
 
     async function restoreBackup() {
-        if (!selectedBackup || busy || !await confirmAction(`Восстановить копию ${selectedBackup}? Текущая история будет сохранена отдельной копией. Выбранные файлы и несохранённые записи плана, очереди и уточнений будут убраны.`)) return;
+        if (!selectedBackup || busy || movingProjectRef.current || !await confirmAction(`Восстановить копию ${selectedBackup}? Текущая история будет сохранена отдельной копией. Черновики, выбранные файлы и несохранённые записи плана, очереди и уточнений будут убраны.`)) return;
         try {
             await invoke("restore_backup", {name: selectedBackup});
+            projectDrafts.current = {};
+            setPrompt("");
+            setTransferDraft(null);
             conversationGeneration.current++;
             discardSnapshot();
             resetScheduledTasks();
@@ -841,7 +882,7 @@ export default function App() {
             await invoke("save_key", {key});
             setKey("");
             setKeySaved(true);
-            clear("saveKey", "Ключ сохранён");
+            clear("saveKey", "Ключ сохранён. Его действительность ещё не проверена.");
         } catch (reason) { report("saveKey", reason); }
     }
 
@@ -858,7 +899,7 @@ export default function App() {
     }
 
     async function submitPrompt() {
-        if (busy || dropBusy.current || !prompt.trim() || !modelId) return;
+        if (busy || movingProjectRef.current || dropBusy.current || !prompt.trim() || !modelId) return;
         if (!contextPreview?.confirmation_id || previewSignature !== contextSignature()) {
             await checkContext();
             return;
@@ -886,14 +927,15 @@ export default function App() {
     async function send() {
         const value = prompt.trim();
         const signature = contextSignature();
-        if (!value || busy || !contextPreview?.confirmation_id || previewSignature !== signature) return;
+        const request = contextRequest.current;
+        if (!value || busy || movingProjectRef.current || !contextPreview?.confirmation_id || previewSignature !== signature) return;
         const tools = contextPreview.project_search_enabled ? "калькулятор и поиск по выбранной папке проекта" : "только калькулятор";
         if (agentMode && !await confirmAction(`Агентный режим отправит до двух платных запросов модели. Сейчас проверен только gpt-oss-20b. Доступны: ${tools}; команды недоступны.`)) return;
         if (scheduledDraft && value === scheduledDraft.prompt && (!agentMode || modelId !== "gpt-oss-20b")) {
             report("send", "Для результата задачи по расписанию выберите агентный режим и модель gpt-oss-20b.");
             return;
         }
-        if (currentModelSource.current !== modelSource || currentModel.current !== modelId || signature !== liveContextSignature.current) return;
+        if (movingProjectRef.current || request !== contextRequest.current || currentModelSource.current !== modelSource || currentModel.current !== modelId || signature !== liveContextSignature.current) return;
         const ids = pendingAttachments.map((attachment) => attachment.id);
         const inputSource = boardInputSource?.text === value ? boardInputSource : null;
         if (await runGeneration(generationCommand(modelSource, modelId, false)!, {confirmationId: contextPreview.confirmation_id, prompt: value, attachmentIds: ids, projectMaterialIds: selectedMaterialIds, modelId, agentMode, scheduledRunId: scheduledDraft?.prompt === value ? scheduledDraft.run_id : null}, value)) {
@@ -1040,9 +1082,17 @@ export default function App() {
 
     const liveContextSignature = useRef("");
     liveContextSignature.current = contextSignature();
+    const previousContextSignature = useRef(liveContextSignature.current);
+    useLayoutEffect(() => {
+        if (previousContextSignature.current !== liveContextSignature.current) {
+            previousContextSignature.current = liveContextSignature.current;
+            contextRequest.current++;
+            setContextPreview(null);
+        }
+    });
 
     async function checkContext() {
-        if (dropBusy.current || contextCheckingRef.current || busy || !modelId) return;
+        if (dropBusy.current || contextCheckingRef.current || busy || movingProjectRef.current || !modelId) return;
         contextCheckingRef.current = true;
         setContextChecking(true);
         const request = ++contextRequest.current;
@@ -1179,7 +1229,7 @@ export default function App() {
     }
     function operationErrors(area: ErrorArea, operations?: string[]) {
         return errors.filter((error) => error.area === area && (!operations || operations.some((operation) => error.id.endsWith(`:${operation}`)))).map((error) => <OperationNotice key={error.id} error={error}>
-            {area === "connection" && <Button type="button" onClick={() => setSettingsOpen(true)}>Настройки подключения</Button>}
+            {area === "connection" && <Button type="button" onClick={openConnectionSettings}>Настройки подключения</Button>}
             {area === "catalog" && error.id.endsWith(":catalog") && <>
                 <p>{catalog ? `Каталог устарел. Сохранённый список от ${new Date(catalog.fetched_at * 1000).toLocaleString()} доступен.` : "Не удалось загрузить модели SimpleClaw. Обновите каталог."}</p>
                 <Button type="button" onClick={() => void refreshModelCatalog()}>Обновить каталог</Button>
@@ -1256,12 +1306,6 @@ export default function App() {
                     <button ref={navigation.trigger} type="button" className="navigation-menu navigation-toggle" aria-label={scheduledTasks.some((task) => task.status === "awaiting_confirmation") ? "Открыть навигацию: задачи ожидают подтверждения" : "Открыть навигацию"} aria-expanded={navigation.open} title="Навигация · ⌘B / Ctrl+B"
                             onClick={(event) => navigation.setOpen(!navigation.open, event.currentTarget)}><ShellIcon name="panel"/>{scheduledTasks.some((task) => task.status === "awaiting_confirmation") && <span className="compact-task-indicator" aria-hidden="true"/>}</button>
                     <h1>{selectedConversation?.title ?? "Беседа"}</h1>
-                    <select className="conversation-project" aria-label="Проект беседы" value={selectedConversation?.project_id ?? 0}
-                            disabled={busy || !selectedConversation} onChange={(event) => void moveConversation(Number(event.target.value) || null)}>
-                        <option value={0}>Без проекта</option>
-                        {projects.filter((item) => !item.archived || item.id === selectedConversation?.project_id)
-                            .map((item) => <option key={item.id} value={item.id}>{item.title}{item.archived ? " (архив)" : ""}</option>)}
-                    </select>
                     {conversationProjectId !== null && <button ref={materialsTrigger} type="button" className="secondary-button" aria-expanded={materialsOpen}
                             onClick={() => materialsOpen ? closeMaterials() : void openMaterials()}>Материалы</button>}
                     <button ref={compactSettingsButton} type="button" className="secondary-button compact-settings"
@@ -1311,7 +1355,7 @@ export default function App() {
                             <pre>{materialPreview.preview}</pre>
                         </section>}
                     </section>}
-                <div className="conversation-view" hidden={materialsOpen}>
+                <div className={`conversation-view${visible.length === 0 && !busy ? " conversation-empty" : ""}`} hidden={materialsOpen}>
                 <div className="history" aria-label="История сообщений" role="region" ref={historyRef} onScroll={(event) => {
                     const element = event.currentTarget;
                     historyAtBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight <= 48;
@@ -1350,9 +1394,9 @@ export default function App() {
                             {message.role === "assistant" && (message.status === "interrupted" || message.status === "failed" || message.status === "stopped") && <AnswerFailure key={`${message.id}:${message.status}`} assistantId={message.id} status={message.status}
                                     code={attempt?.error_code ?? null} httpStatus={attempt?.http_status ?? null} requestId={attempt?.server_request_id ?? null}
                                     source={source}
-                                    ollamaStatus={ollamaStatus} onConnection={() => setSettingsOpen(true)} onOllama={() => void refreshOllamaCatalog()}/>}
+                                    ollamaStatus={ollamaStatus} onConnection={openConnectionSettings} onOllama={() => void refreshOllamaCatalog()}/>}
                             {retryError?.assistantId === message.id && retryError.error.conversation === conversationId && <OperationNotice error={retryError.error}>
-                                {retryError.error.area === "connection" && <Button type="button" onClick={() => setSettingsOpen(true)}>Настройки подключения</Button>}
+                                {retryError.error.area === "connection" && <Button type="button" onClick={openConnectionSettings}>Настройки подключения</Button>}
                             </OperationNotice>}
                             {message.role === "assistant" && (() => {
                                 const sources = context?.agent_sources ?? [];
@@ -1490,11 +1534,19 @@ export default function App() {
                     choosingWindow={choosingWindow} hasSnapshot={!!capturedSnapshot} isMac={isMac} captureWindowSnapshot={captureWindowSnapshot}
                     submitPrompt={submitPrompt} stop={stop} contextChecking={contextChecking}
                     contextReady={!!contextPreview?.confirmation_id && previewSignature === contextSignature()}
-                    actionDisabled={contextChecking || dropLoading || !modelId || !prompt.trim() || (!!contextPreview?.confirmation_id && previewSignature === contextSignature() && ((modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved) || (hasImage && !imageModelSupported)))}
+                    actionDisabled={movingProject || contextChecking || dropLoading || !modelId || !prompt.trim() || (!!contextPreview?.confirmation_id && previewSignature === contextSignature() && ((modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved) || (hasImage && !imageModelSupported)))}
                     beforeInput={<>
                     {operationErrors("attachment")}
                     {dropResults.length > 0 && <div className="file-drop-results" aria-live="polite">{dropResults.map((item, index) => <div key={index}>{item.name}: {item.status}</div>)}</div>}
-                    <div className="composer-project">Проект: {projects.find((project) => project.id === conversationProjectId)?.title ?? "Без проекта"}</div>
+                    <div className="composer-project">
+                        <button type="button" className="secondary-button" disabled={busy || movingProject || !selectedConversation} aria-expanded={projectPickerOpen} onClick={() => { setProjectPickerOpen(!projectPickerOpen); setProjectQuery(""); }}>Проект: {projects.find((project) => project.id === conversationProjectId)?.title ?? "Без проекта"}</button>
+                        {projectPickerOpen && <div className="project-picker">
+                            <label>Поиск проекта<input value={projectQuery} onChange={(event) => setProjectQuery(event.target.value)} autoFocus/></label>
+                            {[{id: null, title: "Без проекта"}, ...projects.filter((item) => !item.archived)].filter((item) => item.title.toLocaleLowerCase().includes(projectQuery.trim().toLocaleLowerCase())).map((item) => <button type="button" className="secondary-button" key={item.id ?? 0} disabled={movingProject} aria-current={item.id === conversationProjectId ? "true" : undefined} onClick={() => item.id === conversationProjectId ? setProjectPickerOpen(false) : void moveConversation(item.id)}>{item.title}{item.id === conversationProjectId ? " ✓" : ""}</button>)}
+                        </div>}
+                        {transferDraft && !prompt && <button type="button" className="secondary-button" onClick={() => { setPrompt(transferDraft.text); delete projectDrafts.current[`${conversationId}:${transferDraft.projectId ?? 0}`]; setTransferDraft(null); promptField.current?.focus(); }}>Перенести черновик из прежнего проекта</button>}
+                        {operationErrors("navigation", ["moveConversation"])}
+                    </div>
                     {(pendingAttachments.length + selectedMaterialIds.length > 0) && <div className="composer-chips" aria-label="Выбранный контекст">
                         {pendingAttachments.slice(0, 2).map((item) => <span key={item.id}><span>{item.name} · {item.mime} · {item.size} Б</span> <button type="button" disabled={busy} aria-label={`Убрать ${item.name}`} onClick={() => void removeAttachment(item.id)}>×</button></span>)}
                         {selectedMaterialIds.slice(0, Math.max(0, 2 - pendingAttachments.length)).map((id) => {
@@ -1595,11 +1647,6 @@ export default function App() {
                             </details>}
                             {!eligibleSkills.length && <small>В библиотеке проекта нет Markdown-файлов до 16 КиБ.</small>}
                     </div>}
-                            <label htmlFor="request-mode">Режим следующего запроса</label>
-                            <select id="request-mode" value={agentMode ? "agent" : "chat"} disabled={busy} onChange={(event) => { setAgentMode(event.target.value === "agent"); setContextPreview(null); }}>
-                                <option value="chat">Чат</option>
-                                <option value="agent" disabled={modelSource === "ollama" || modelId !== "gpt-oss-20b"}>Агент · только gpt-oss-20b</option>
-                            </select>
                             <small>Агент: калькулятор и поиск при явно подключённой папке; команды недоступны. До двух платных запросов с подтверждением.</small>
                     {selectedMaterialIds.map((id) => { const item = projectMaterials.find((material) => material.id === id); return <div key={id}>
                         <span>{item?.name ?? "Материал недоступен"} · версия {item?.version} · {item?.size} Б</span>
@@ -1629,6 +1676,10 @@ export default function App() {
                             <ModelPicker models={catalog?.models ?? []} categories={categories} value={modelId} source={modelSource} ollamaModels={ollamaModels} ollamaStatus={ollamaStatus} onRefreshOllama={() => void refreshOllamaCatalog()} disabled={busy}
                                          fetchedAt={catalog?.fetched_at ?? null} catalogFailed={errors.some((error) => error.area === "catalog")}
                                          onChange={(id, source) => { setModelSource(source); setModelId(id); try { localStorage.setItem("model.source", source); localStorage.setItem("model.id", id); } catch { /* Selection still works for this session. */ } if (source === "ollama" || id !== "gpt-oss-20b") setAgentMode(false); setContextPreview(null); }}/>
+                            <select aria-label="Режим следующего запроса" value={agentMode ? "agent" : "chat"} disabled={busy} onChange={(event) => { setAgentMode(event.target.value === "agent"); setContextPreview(null); }}>
+                                <option value="chat">Чат</option>
+                                <option value="agent" disabled={modelSource === "ollama" || modelId !== "gpt-oss-20b"}>Агент · только gpt-oss-20b</option>
+                            </select>
                             {agentMode && <span className="agent-mode-chip">Агент · калькулятор{conversationProjectId !== null ? " и поиск при подключённой папке" : ""}</span>}
                             {modelSource === "simpleclaw" && operationErrors("catalog")}
                             <details className="model-details">
@@ -1654,7 +1705,7 @@ export default function App() {
                     {!modelId && <p role="status">Выберите модель для проверки состава запроса.</p>}
                     {modelId && (!contextPreview || previewSignature !== contextSignature()) && <p className="composer-route">{modelSource === "ollama" ? "Локально · Ollama" : modelId === "local-mock" ? "Тест · без сети" : "SimpleClaw · платный API"} · {modelId}</p>}
                     {hasImage && !imageModelSupported && <p role="alert">{modelSource === "ollama" ? "Изображения в Ollama пока не поддерживаются. Удалите изображение из запроса." : "Изображения поддерживаются только для gpt-6-luna по документации SimpleClaw. Выберите эту модель или удалите изображение."}</p>}
-                    {modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved && <p role="alert">Подключите API-ключ. <Button type="button" onClick={() => setSettingsOpen(true)}>Настройки подключения</Button></p>}
+                    {modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved && <p role="alert">Подключите API-ключ. <Button type="button" onClick={openConnectionSettings}>Настройки подключения</Button></p>}
 
                     </>}/>
 
@@ -1683,7 +1734,7 @@ export default function App() {
             <Dialog open={createConversationConfirm} onOpenChange={setCreateConversationConfirm}>
                 <DialogContent aria-describedby={undefined} onCloseAutoFocus={(event) => { event.preventDefault(); promptField.current?.focus(); }}>
                     <DialogTitle>Создать беседу?</DialogTitle>
-                    <p>Черновик, несохранённые записи плана и выбранные файлы будут убраны.</p>
+                    <p>Текст черновика сохранится до закрытия приложения. Несохранённые записи плана и выбранные файлы будут убраны.</p>
                     <button type="button" className="secondary-button" onClick={() => setCreateConversationConfirm(false)}>Отмена</button>
                     <button type="button" onClick={() => { setCreateConversationConfirm(false); void createConversation(undefined, true); }}>Создать беседу</button>
                 </DialogContent>
@@ -1740,7 +1791,7 @@ export default function App() {
                     </div>
                 </DialogContent>
             </Dialog>
-            <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+            <Dialog open={settingsOpen} onOpenChange={(open) => { setSettingsOpen(open); if (!open) setSettingsSection(null); }}>
                 <DialogContent className="settings-content" aria-describedby={undefined}
                                onCloseAutoFocus={(event) => {
                                    event.preventDefault();
@@ -1748,10 +1799,20 @@ export default function App() {
                                    settingsTrigger.current = null;
                                }}>
                 <header className="settings-header"><DialogTitle className="text-base font-semibold">Настройки</DialogTitle>
-                    <Button type="button" onClick={closeSettings}>Закрыть</Button></header>
-                <section className="settings-section" aria-labelledby="connection-title">
+                    <Button type="button" onClick={() => { setSettingsSection(null); closeSettings(); }}>Закрыть</Button></header>
+                <div className={`settings-layout${settingsSection === null ? " settings-list" : " settings-detail"}`}>
+                <nav className="settings-section settings-nav" aria-label="Разделы настроек">
+                    <Button ref={settingsFirstSection} type="button" autoFocus onClick={() => setSettingsSection("connection")}>Подключение</Button>
+                    <Button type="button" onClick={() => setSettingsSection("appearance")}>Внешний вид</Button>
+                    <Button type="button" onClick={() => setSettingsSection("response")}>Ответы</Button>
+                    <Button type="button" onClick={() => setSettingsSection("data")}>Данные</Button>
+                </nav>
+                <div className="settings-pane">
+                {settingsSection !== null && <div className="settings-section settings-back"><Button type="button" autoFocus onClick={() => { setSettingsSection(null); requestAnimationFrame(() => settingsFirstSection.current?.focus()); }}>Назад к разделам</Button></div>}
+                {settingsSection === "connection" && <section className="settings-section" aria-labelledby="connection-title">
                     <h3 id="connection-title">Подключение</h3>
                     {operationErrors("connection")}
+                    <p>Ключ начинается с sc_. Сохранение не проверяет его действительность и соединение с SimpleClaw.</p>
                     <label htmlFor="api-key">Ключ SimpleClaw · {keySaved ? "сохранён" : "не сохранён"}</label>
                     <input id="api-key" type="password" value={key} autoComplete="off"
                            onChange={(event) => setKey(event.target.value)} placeholder="Введите ключ"/>
@@ -1761,15 +1822,15 @@ export default function App() {
                         {keySaved && <Button type="button" disabled={busy}
                                              onClick={() => void deleteKey()}>Удалить ключ</Button>}
                     </div>
-                </section>
-                <section className="settings-section" aria-labelledby="appearance-title">
+                </section>}
+                {settingsSection === "appearance" && <section className="settings-section" aria-labelledby="appearance-title">
                     <h3 id="appearance-title">Внешний вид</h3>
                     <label htmlFor="theme">Тема</label>
                     <NativeSelect id="theme" value={theme} onChange={(event) => setTheme(event.target.value as Theme)}>
                         <option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option>
                     </NativeSelect>
-                </section>
-                <section className="settings-section" aria-labelledby="response-style-title">
+                </section>}
+                {settingsSection === "response" && <section className="settings-section" aria-labelledby="response-style-title">
                     <h3 id="response-style-title">Стиль ответа</h3>
                     <label htmlFor="response-style">Для следующих запросов</label>
                     <NativeSelect id="response-style" value={responseStyle} disabled={busy}
@@ -1777,8 +1838,8 @@ export default function App() {
                         <option value="concise">Кратко</option><option value="balanced">Сбалансированно</option>
                         <option value="detailed">Подробно</option>
                     </NativeSelect>
-                </section>
-                <section className="settings-section" aria-labelledby="data-title">
+                </section>}
+                {settingsSection === "data" && <section className="settings-section" aria-labelledby="data-title">
                     <h3 id="data-title">Данные</h3>
                     {operationErrors("data")}
                     <Button type="button" disabled={busy}
@@ -1790,8 +1851,9 @@ export default function App() {
                     </NativeSelect>
                     <Button type="button" disabled={busy || !selectedBackup}
                             onClick={() => void restoreBackup()}>Восстановить</Button>
-                </section>
-
+                </section>}
+                </div>
+                </div>
                 </DialogContent>
             </Dialog>
         </main>
