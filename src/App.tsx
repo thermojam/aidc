@@ -1127,14 +1127,13 @@ export default function App() {
     }
 
     const paletteCommands = [
-        {id: "new", label: "Новая беседа", shortcut: "⌘N / Ctrl+N"},
+        ...(!busy && !dropLoading ? [{id: "new", label: "Новая беседа", shortcut: "⌘N / Ctrl+N"}] : []),
         {id: "search", label: "Найти беседу"},
-        {id: "context", label: "Проверить контекст"},
-        {id: "navigation", label: "Показать или скрыть навигацию", shortcut: "⌘B / Ctrl+B"},
         {id: "settings", label: "Настройки", shortcut: "⌘, / Ctrl+,"},
-        {id: "attach", label: "Прикрепить текстовый файл"},
-        {id: "attach-image", label: "Прикрепить изображение"},
-        {id: "artifact", label: "Открыть последний результат"},
+        {id: "navigation", label: "Показать или скрыть навигацию", shortcut: "⌘B / Ctrl+B"},
+        ...(!busy && !dropLoading && !contextChecking && modelId && prompt.trim() ? [{id: "context", label: "Проверить контекст"}] : []),
+        ...(!busy && !dropLoading ? [{id: "attach", label: "Прикрепить текстовый файл"}, {id: "attach-image", label: "Прикрепить изображение"}] : []),
+        ...(history.artifacts.length ? [{id: "artifact", label: "Открыть последний результат"}] : []),
     ].filter((command) => command.label.toLocaleLowerCase().includes(paletteQuery.trim().toLocaleLowerCase())).slice(0, paletteQuery.trim() ? undefined : 3);
     const paletteConversations = paletteQuery.trim() ? (paletteMatches.query === paletteQuery.trim() ? paletteMatches.items : []) : recentIds.map((id) => conversations.find((item) => item.id === id && !item.archived)).filter((item): item is Conversation => !!item).slice(0, 10);
     const paletteProjects = paletteQuery.trim() ? projects.filter((item) => !item.archived && item.title.toLocaleLowerCase().includes(paletteQuery.trim().toLocaleLowerCase())) : [];
@@ -1182,7 +1181,7 @@ export default function App() {
         return errors.filter((error) => error.area === area && (!operations || operations.some((operation) => error.id.endsWith(`:${operation}`)))).map((error) => <OperationNotice key={error.id} error={error}>
             {area === "connection" && <Button type="button" onClick={() => setSettingsOpen(true)}>Настройки подключения</Button>}
             {area === "catalog" && error.id.endsWith(":catalog") && <>
-                <p>{catalog ? `Каталог устарел. Сохранённый список от ${new Date(catalog.fetched_at * 1000).toLocaleString()} доступен.` : "Не удалось загрузить модели. Локальный тест остаётся доступным."}</p>
+                <p>{catalog ? `Каталог устарел. Сохранённый список от ${new Date(catalog.fetched_at * 1000).toLocaleString()} доступен.` : "Не удалось загрузить модели SimpleClaw. Обновите каталог."}</p>
                 <Button type="button" onClick={() => void refreshModelCatalog()}>Обновить каталог</Button>
             </>}
             {error.id.endsWith(":categories") && <Button type="button" onClick={() => void invoke<ModelCategory[]>("list_model_categories").then((items) => {
@@ -1345,7 +1344,7 @@ export default function App() {
                                 <small>{statusLabel[message.status] ?? message.status}</small>}
                             {message.role === "assistant" && <small>
                                 Модель: {attempt?.model_id ?? context?.model_id ?? "неизвестна"}
-                                {source === "mock" ? " · Тестовый ответ" : source === "unknown" ? " · Источник неизвестен" : source === "ollama" ? " · Локально · Ollama" : ""}
+                                {source === "mock" ? " · Исторический тест" : source === "unknown" ? " · Источник неизвестен" : source === "ollama" ? " · Локально · Ollama" : ""}
                                 {message.status === "completed" ? " · Завершено" : ` · ${statusLabel[message.status] ?? message.status}`}
                             </small>}
                             {message.role === "assistant" && (message.status === "interrupted" || message.status === "failed" || message.status === "stopped") && <AnswerFailure key={`${message.id}:${message.status}`} assistantId={message.id} status={message.status}
@@ -1708,7 +1707,6 @@ export default function App() {
                     {paletteProjects.map((item) => <button key={`project-${item.id}`} type="button" className="secondary-button"
                         onKeyDown={paletteResultKeyDown} onClick={() => { closePalette(); setConversationSearch(""); setSearchMatches(null); setProjectFilter(item.id); setTasksView(false); navigation.setOpen(true); }}>Проект · {item.title}</button>)}
                     {paletteCommands.map((command) => <button key={command.id} type="button" className="secondary-button"
-                        disabled={busy && ["new", "context", "attach", "attach-image"].includes(command.id)}
                         onKeyDown={paletteResultKeyDown}
                         onClick={() => { closePalette(); requestAnimationFrame(() => runCommand(command.id)); }}>{command.label}{command.shortcut && <span>{command.shortcut}</span>}</button>)}
                     {!paletteCommands.length && !paletteConversations.length && !paletteProjects.length && <p>Ничего не найдено.</p>}
