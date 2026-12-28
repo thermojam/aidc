@@ -35,9 +35,10 @@ export default function TasksView({tasks, busy, conversations, selectedConversat
                 </div>
                 <div className="scheduled-task-panel">
                     <h2>Новое расписание</h2>
+                    <p><strong>Только пока AIDC открыт.</strong> Отправка запроса остаётся ручной.</p>
                     <p>Беседа: {selectedConversation?.title ?? "Текущая беседа"}</p>
                     {scheduleErrors}
-                    <p>Срок проверяется при запуске приложения и каждые 30 секунд, пока окно открыто. Уведомление ведёт к ожидающей задаче или готовому результату. Закрытое приложение не выполняет задачи. Отправка всегда остаётся ручной.</p>
+                    <p>Срок проверяется при запуске приложения и каждые 30 секунд, пока окно открыто. Уведомление ведёт к ожидающей задаче или готовому результату.</p>
                     {scheduleNotificationsEnabled ?
                         <button type="button" className="secondary-button" onClick={() => { localStorage.removeItem("scheduleNotifications"); setScheduleNotificationsEnabled(false); }}>Выключить уведомления</button> :
                         <button type="button" className="secondary-button" onClick={() => void enableScheduleNotifications()}>Включить уведомления</button>}

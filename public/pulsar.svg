@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="40 40 280 280">
+<defs>
+<linearGradient id="l1darka" x2=".3" y2="1.5">
+<stop offset="0" stop-color="#a2dbff" stop-opacity="1"/>
+<stop offset="1" stop-color="#088ce9" stop-opacity="1"/>
+</linearGradient>
+<radialGradient id="l1darkspot" cx=".5" cy=".5" r=".5">
+<stop offset="0" stop-color="#a2dbff" stop-opacity="0.36"/>
+<stop offset="0.24" stop-color="#a2dbff" stop-opacity="0.14"/>
+<stop offset="0.55" stop-color="#a2dbff" stop-opacity="0.048"/>
+<stop offset="1" stop-color="#a2dbff" stop-opacity="0"/>
+</radialGradient>
+</defs>
+<circle cx="180" cy="180" r="100" fill="url(#l1darkspot)"/>
+<circle cx="180" cy="180" r="25" fill="url(#l1darka)"/>
+<circle cx="193.311" cy="125.605" r="18" fill="#f9f9fb"/>
+<circle cx="230.827" cy="156.493" r="18" fill="url(#l1darka)"/>
+<circle cx="230.069" cy="205.082" r="18" fill="#f9f9fb"/>
+<circle cx="191.608" cy="234.784" r="18" fill="#f9f9fb"/>
+<circle cx="144.406" cy="223.233" r="18" fill="#f9f9fb"/>
+<circle cx="124.007" cy="179.126" r="18" fill="#f9f9fb"/>
+<circle cx="145.772" cy="135.678" r="18" fill="#f9f9fb"/>
+<circle cx="233.023" cy="107.278" r="14.7" fill="#f9f9fb"/>
+<circle cx="269.916" cy="176.113" r="14.7" fill="url(#l1darka)"/>
+<circle cx="239.1" cy="247.876" r="14.7" fill="#f9f9fb"/>
+<circle cx="163.781" cy="268.527" r="14.7" fill="#f9f9fb"/>
+<circle cx="100.675" cy="222.515" r="14.7" fill="#f9f9fb"/>
+<circle cx="97.302" cy="144.489" r="14.7" fill="#f9f9fb"/>
+<circle cx="156.203" cy="93.203" r="14.7" fill="#f9f9fb"/>
+<circle cx="272.243" cy="114.73" r="11.5" fill="#f9f9fb"/>
+<circle cx="288.543" cy="211.424" r="11.5" fill="url(#l1darka)"/>
+<circle cx="223.107" cy="284.455" r="11.5" fill="#f9f9fb"/>
+<circle cx="125.211" cy="278.829" r="11.5" fill="#f9f9fb"/>
+<circle cx="68.572" cy="198.783" r="11.5" fill="#f9f9fb"/>
+<circle cx="95.841" cy="104.593" r="11.5" fill="#f9f9fb"/>
+<circle cx="186.483" cy="67.186" r="11.5" fill="#f9f9fb"/>
+<circle cx="296.974" cy="133.171" r="8" fill="#f9f9fb"/>
+<circle cx="289.545" cy="242.257" r="8" fill="url(#l1darka)"/>
+<circle cx="199.626" cy="304.462" r="8" fill="#f9f9fb"/>
+<circle cx="94.928" cy="272.945" r="8" fill="#f9f9fb"/>
+<circle cx="54.291" cy="171.438" r="8" fill="#f9f9fb"/>
+<circle cx="108.316" cy="76.379" r="8" fill="#f9f9fb"/>
+<circle cx="216.32" cy="59.348" r="8" fill="#f9f9fb"/>
+<circle cx="309.023" cy="152.122" r="4.7" fill="#f9f9fb"/>
+<circle cx="282.24" cy="263.493" r="4.7" fill="url(#l1darka)"/>
+<circle cx="178.468" cy="311.991" r="4.7" fill="#f9f9fb"/>
+<circle cx="75.85" cy="261.098" r="4.7" fill="#f9f9fb"/>
+<circle cx="51.659" cy="149.136" r="4.7" fill="#f9f9fb"/>
+<circle cx="124.111" cy="60.416" r="4.7" fill="#f9f9fb"/>
+<circle cx="238.649" cy="61.745" r="4.7" fill="#f9f9fb"/>
+</svg>

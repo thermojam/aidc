@@ -23,3 +23,6 @@ tauri-plugin-dialog = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart"] }
 tokio = { version = "1", features = ["time"] }
 tauri-plugin-notification = "2.8.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

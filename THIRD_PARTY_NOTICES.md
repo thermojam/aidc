@@ -22,6 +22,11 @@ Sources retrieved 2026-11-11:
 - https://raw.githubusercontent.com/shadcn-ui/ui/main/apps/v4/registry/new-york-v4/ui/native-select.tsx
 - https://raw.githubusercontent.com/shadcn-ui/ui/main/LICENSE.md
 
+## Nunito
+
+Copyright 2014 The Nunito Project Authors (https://github.com/googlefonts/nunito).
+The bundled Nunito variable font is distributed under the [SIL Open Font License 1.1](public/fonts/OFL.txt).
+
 ## shadcn/ui license (applies to src/components/ui)
 
 MIT License

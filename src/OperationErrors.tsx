@@ -77,7 +77,7 @@ const operations: Record<string, Operation> = {
 };
 
 const recovery: Record<ErrorArea, string> = {
-    catalog: "Локальный тест доступен. Попробуйте обновить каталог ещё раз.",
+    catalog: "Проверьте соединение и обновите каталог.",
     send: "Проверьте состояние ответа и контекст перед новой отправкой. Автоматического повтора нет; расход без usage неизвестен.",
     attachment: "Текст сообщения сохранён. Выберите файл заново или удалите недоступное вложение.",
     data: "Данные автоматически не удаляются. Проверьте список копий и повторите нужное действие.",
@@ -98,7 +98,7 @@ export type OperationError = {
 // Never retain the original exception: native errors can contain file paths or request data.
 export function safeDiagnostic(operation: string, reason: unknown, metadata?: {code: string | null; httpStatus: number | null; requestId: string | null}) {
     const text = typeof reason === "string" ? reason : "";
-    const knownCodes = ["OLLAMA_UNAVAILABLE", "OLLAMA_MODEL_UNAVAILABLE", "UPSTREAM_USAGE_UNCERTAIN", "RUBLE_LIMIT", "TOKEN_LIMIT", "UNAUTHORIZED", "INVALID_API_KEY", "HTTP_ERROR", "STREAM_INTERRUPTED", "NETWORK_ERROR", "PRICE_CHANGED", "IMAGE_PRICE_CHANGED", "AUDIO_PRICE_CHANGED", "SERVER_ERROR", "NETWORK_RESULT_UNKNOWN", "STREAM_IDLE_TIMEOUT", "INVALID_SSE", "RESPONSE_TOO_LARGE", "DATABASE_ERROR", "MODEL_SNAPSHOT_MISMATCH", "TOOL_LOOP_LIMIT", "INVALID_TOOL_CALL", "UNKNOWN_TOOL", "RUBLE_RATE_LIMIT", "TOKEN_RATE_LIMIT"];
+    const knownCodes = ["OLLAMA_UNAVAILABLE", "OLLAMA_MODEL_UNAVAILABLE", "UPSTREAM_USAGE_UNCERTAIN", "RUBLE_LIMIT", "TOKEN_LIMIT", "UNAUTHORIZED", "INVALID_API_KEY", "HTTP_ERROR", "STREAM_INTERRUPTED", "NETWORK_ERROR", "PRICE_CHANGED", "IMAGE_PRICE_CHANGED", "AUDIO_PRICE_CHANGED", "SERVER_ERROR", "NETWORK_RESULT_UNKNOWN", "STREAM_IDLE_TIMEOUT", "INVALID_SSE", "RESPONSE_TOO_LARGE", "DATABASE_ERROR", "MODEL_SNAPSHOT_MISMATCH", "SOURCE_CHANGED", "DUPLICATE_TOOL_CALL", "INVALID_TOOL_ARGUMENTS", "PROJECT_SCOPE_CHANGED", "TOOL_LOOP_LIMIT", "INVALID_TOOL_CALL", "UNKNOWN_TOOL", "RUBLE_RATE_LIMIT", "TOKEN_RATE_LIMIT"];
     const microphoneCodes: Record<string, string> = {
         NotAllowedError: "MICROPHONE_PERMISSION_DENIED", SecurityError: "MICROPHONE_PERMISSION_DENIED",
         NotFoundError: "MICROPHONE_NOT_FOUND", NotReadableError: "MICROPHONE_UNAVAILABLE",
@@ -136,11 +136,12 @@ export function useOperationErrors(conversation: number) {
             MICROPHONE_UNSUPPORTED: "Запись звука не поддерживается в этом окне.",
             MICROPHONE_ABORTED: "Запись была прервана. Попробуйте снова."
         };
-        const message = diagnostic.connection ? "Подключите API-ключ или замените ключ, который сервер не принял." : microphoneMessages[diagnostic.code] ?? `Не удалось выполнить: ${definition.title.toLowerCase()}. ${safeReason}${recovery[area]}`;
+        const catalogFailure = operation === "catalog" && area === "catalog";
+        const message = catalogFailure ? "Не удалось обновить каталог SimpleClaw." : diagnostic.connection ? "Подключите API-ключ или замените ключ, который сервер не принял." : microphoneMessages[diagnostic.code] ?? `Не удалось выполнить: ${definition.title.toLowerCase()}. ${safeReason}${recovery[area]}`;
         const id = identity(operation);
         const error: OperationError = {...diagnostic, id, area, conversation: definition.global ? null : conversation, message};
         setErrors((current) => ({...current, [id]: error}));
-        if (!["stop", "runGeneration", "send", "checkContext"].includes(operation) && (definition.global || conversation === activeConversation.current)) notify(message, id, area === "catalog" || area === "schedule" ? 8000 : Infinity);
+        if (!catalogFailure && !["stop", "runGeneration", "send", "checkContext"].includes(operation) && (definition.global || conversation === activeConversation.current)) notify(message, id, area === "catalog" || area === "schedule" ? 8000 : Infinity);
     }
     function clear(operation: string, success?: string) {
         const id = identity(operation);
@@ -232,7 +233,7 @@ export function AnswerFailure({status, code, httpStatus, requestId, assistantId,
     const [checkingOllama, setCheckingOllama] = useState(false);
     const diagnostic = safeDiagnostic(`Ответ #${assistantId}`, "", {code, httpStatus, requestId});
     const error: OperationError = {...diagnostic, id: `answer:${assistantId}`, area: "send", conversation: null,
-        message: `${status === "stopped" ? "Ответ остановлен." : status === "interrupted" ? "Ответ прерван." : diagnostic.connection ? "Ключ не принят." : source === "ollama" ? "Не удалось завершить ответ Ollama. Запустите сервер и проверьте модель." : "Не удалось завершить ответ."} Частичный текст сохранён. ${source === "cloud" ? "Списание неизвестно. " : ""}Вы можете повторить запрос.`};
+        message: `${status === "stopped" ? "Ответ остановлен." : status === "interrupted" ? "Ответ прерван." : code === "SOURCE_CHANGED" || code === "PROJECT_SCOPE_CHANGED" ? "Источник изменился. Проверьте состав запроса и подтвердите новый ход." : diagnostic.connection ? "Ключ не принят." : source === "ollama" ? "Не удалось завершить ответ Ollama. Запустите сервер и проверьте модель." : "Не удалось завершить ответ."} Частичный текст сохранён. ${source === "cloud" ? "Списание неизвестно. " : ""}Вы можете повторить запрос.`};
     return <OperationNotice error={error} announce={false} saved>{diagnostic.connection && <Button type="button" onClick={onConnection}>Настройки подключения</Button>}
         {source === "ollama" && status !== "stopped" && <><Button type="button" onClick={() => { setCheckingOllama(true); onOllama(); }}>Проверить Ollama</Button>
             {checkingOllama && <p role="status">{ollamaStatus === "loading" ? "Проверяем Ollama…" : ollamaStatus === "ready" ? "Ollama доступна. Проверьте, установлена ли нужная модель." : ollamaStatus === "error" ? "Ollama недоступна. Запустите её и проверьте соединение." : "Проверяем Ollama…"}</p>}</>}</OperationNotice>;
