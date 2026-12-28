@@ -1,3 +1,5 @@
+mod agent_run;
+mod agent_excerpt;
 mod artifacts;
 use artifacts::{artifacts_valid, create_artifact_in_db};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -37,14 +39,20 @@ fn calculator_tool() -> serde_json::Value {
 }
 
 fn project_search_tool() -> serde_json::Value {
-    serde_json::json!({"type":"function","function":{"name":"search_project","description":"Ищет буквальную фразу только в поддерживаемых текстовых файлах первого уровня выбранной папки проекта. Вернёт короткие фрагменты с путями и номерами строк.","parameters":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":200}},"required":["query"],"additionalProperties":false}}})
+    serde_json::json!({"type":"function","function":{"name":"search_project","description":"Ищет буквальную фразу только в поддерживаемых текстовых файлах первого уровня выбранной папки проекта. Также ищет в выбранных версиях материалов. Вернёт короткие фрагменты, номера строк и source_ref для read_excerpt.","parameters":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":200}},"required":["query"],"additionalProperties":false}}})
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct AgentSource {
     relative_path: String,
     line: usize,
     excerpt: String,
+    #[serde(default)]
+    last_line: Option<usize>,
+    #[serde(default)]
+    source_ref: Option<String>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 fn run_calculator_tool(arguments: &str) -> Result<serde_json::Value, String> {
@@ -142,6 +150,10 @@ struct ContextPreview {
     request_bytes: usize,
     #[serde(default)]
     agent_sources: Vec<AgentSource>,
+    #[serde(default)]
+    agent_materials: Vec<agent_excerpt::Material>,
+    #[serde(default)]
+    agent_folder_name: Option<String>,
     #[serde(default)]
     project_search_enabled: bool,
     #[serde(default)]
@@ -327,6 +339,8 @@ struct ArtifactVersion {
 
 #[derive(Serialize)]
 struct AttemptMeta {
+    attempt_id: i64,
+    agent_run: Option<agent_run::Snapshot>,
     assistant_id: i64,
     model_id: Option<String>,
     server_response_id: Option<String>,
@@ -355,7 +369,8 @@ struct AttachmentMeta {
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 enum StreamEvent {
     Delta { attempt_id: i64, seq: i64, text: String },
-    End { attempt_id: i64, status: String, error_code: Option<String>, request_id: Option<String>, http_status: Option<u16> },
+    Agent { attempt_id: i64, seq: i64, kind: &'static str, step_id: Option<String>, tool: Option<String> },
+    End { attempt_id: i64, seq: i64, status: String, error_code: Option<String>, request_id: Option<String>, http_status: Option<u16> },
 }
 
 fn init_db(db: &Connection) -> rusqlite::Result<()> {
@@ -375,8 +390,6 @@ fn init_db(db: &Connection) -> rusqlite::Result<()> {
            status TEXT NOT NULL CHECK(status IN ('streaming', 'completed', 'interrupted', 'stopped')),
            last_seq INTEGER NOT NULL DEFAULT 0
          );
-         UPDATE messages SET status='interrupted' WHERE status='streaming';
-         UPDATE attempts SET status='interrupted' WHERE status='streaming';
          COMMIT;",
     )?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -454,8 +467,17 @@ fn init_db(db: &Connection) -> rusqlite::Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 18 { db.execute_batch(include_str!("../migrations/0020_project_groups.sql"))?; }
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != 19 { return Err(rusqlite::Error::InvalidQuery); }
-    Ok(())
+    if version == 19 { db.execute_batch(include_str!("../migrations/0021_agent_run.sql"))?; }
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != 20 { return Err(rusqlite::Error::InvalidQuery); }
+    let recovery = db.unchecked_transaction()?;
+    recovery.execute("UPDATE attempts SET last_seq=last_seq+1 WHERE agent_contract IS NOT NULL AND status='streaming'", [])?;
+    recovery.execute("UPDATE messages SET status='interrupted' WHERE status='streaming'", [])?;
+    recovery.execute("UPDATE attempts SET status='interrupted' WHERE status='streaming'", [])?;
+    recovery.execute("UPDATE agent_run_steps SET status='interrupted' WHERE status='running'", [])?;
+    recovery.execute("UPDATE attempts SET error_code='NETWORK_RESULT_UNKNOWN' WHERE agent_contract IS NOT NULL
+        AND status='interrupted' AND error_code IS NULL AND post_count>0", [])?;
+    recovery.commit()
 }
 
 fn default_response_style() -> String { "balanced".into() }
@@ -832,6 +854,11 @@ fn decode_text(bytes: &[u8]) -> Result<String, String> {
     }
 }
 
+fn supported_text_extension(path: &Path) -> bool {
+    let extension = path.extension().and_then(|part| part.to_str()).unwrap_or("").to_ascii_lowercase();
+    ["txt", "md", "csv", "json", "yaml", "yml", "toml", "xml", "html", "css", "js", "jsx", "ts", "tsx", "rs", "py", "sql", "svg"].contains(&extension.as_str())
+}
+
 fn attachment_metadata(path: &Path) -> Result<(String, u64), String> {
     if path.symlink_metadata().map_err(|_| "Файл не найден")?.file_type().is_symlink() {
         return Err("Символические ссылки не поддерживаются".into());
@@ -842,8 +869,7 @@ fn attachment_metadata(path: &Path) -> Result<(String, u64), String> {
     if is_secret_attachment(&lower, &path) {
         return Err("Файл с возможными секретами нельзя прикрепить".into());
     }
-    let extension = path.extension().and_then(|part| part.to_str()).unwrap_or("").to_ascii_lowercase();
-    if !["txt", "md", "csv", "json", "yaml", "yml", "toml", "xml", "html", "css", "js", "jsx", "ts", "tsx", "rs", "py", "sql", "svg"].contains(&extension.as_str()) {
+    if !supported_text_extension(&path) {
         return Err("Поддерживаются только выбранные текстовые форматы".into());
     }
     let metadata = std::fs::metadata(&path).map_err(|_| "Не удалось проверить файл")?;
@@ -1040,7 +1066,7 @@ fn with_agent_tools(mut payload: serde_json::Value, enabled: bool, project_searc
     if enabled {
         let request = payload.as_object_mut().ok_or("INVALID_REQUEST")?;
         let mut tools = vec![calculator_tool()];
-        if project_search_enabled { tools.push(project_search_tool()); }
+        if project_search_enabled { tools.extend([project_search_tool(), agent_excerpt::tool()]); }
         request.insert("tools".into(), serde_json::Value::Array(tools));
         request.insert("tool_choice".into(), serde_json::json!("auto"));
     }
@@ -1072,6 +1098,11 @@ fn chat_payload(db: &Connection, context: &ContextPreview, tail: Option<(&str, &
         }
         let content = if parts.len() == 1 { serde_json::Value::String(message.content.clone()) } else { serde_json::Value::Array(parts) };
         messages.push(serde_json::json!({"role": message.role, "content": content}));
+    }
+    if !context.agent_materials.is_empty() {
+        let selected = context.agent_materials.iter().map(agent_excerpt::Material::descriptor).collect::<Vec<_>>();
+        let metadata = serde_json::json!({"selected_materials":selected});
+        messages.push(serde_json::json!({"role":"user","content":metadata.to_string()}));
     }
     let mut payload = serde_json::json!({"model": context.model_id, "messages": messages, "max_tokens": 1024, "stream": true});
     if context.model_source == "ollama" && context.model_id.to_ascii_lowercase().starts_with("qwen3.5:") { payload["reasoning_effort"] = serde_json::json!("none"); }
@@ -1588,60 +1619,6 @@ fn project_folder_file(db: &Connection, project_id: i64, relative_path: &str) ->
     Ok(path)
 }
 
-fn search_project_files(db: &Connection, conversation_id: i64, query: &str) -> Result<(Vec<String>, Vec<AgentSource>), String> {
-    let query = query.trim();
-    if query.is_empty() || query.chars().count() > 200 { return Err("Запрос поиска должен содержать от 1 до 200 символов".into()); }
-    let project_id: i64 = db.query_row(
-        "SELECT p.id FROM conversations c JOIN projects p ON p.id=c.project_id JOIN project_folders f ON f.project_id=p.id WHERE c.id=?1 AND c.archived=0 AND p.archived=0",
-        [conversation_id], |row| row.get(0),
-    ).map_err(|_| "Для беседы не выбрана папка проекта".to_string())?;
-    let root = project_folder_path(db, project_id)?;
-    let needle = query.to_lowercase();
-    let mut scanned_bytes = 0usize;
-    let mut files_read = Vec::new();
-    let mut sources = Vec::new();
-    for (index, entry) in std::fs::read_dir(root).map_err(|_| "Не удалось прочитать выбранную папку")?.enumerate() {
-        if index >= 500 { return Err("В выбранной папке больше 500 элементов".into()); }
-        let entry = entry.map_err(|_| "Не удалось прочитать элемент папки")?;
-        let name = entry.file_name().into_string().map_err(|_| "Имя файла не поддерживается")?;
-        let file_type = entry.file_type().map_err(|_| "Не удалось проверить элемент папки")?;
-        if file_type.is_dir() { continue; }
-        if file_type.is_symlink() { return Err("В выбранной папке есть символическая ссылка; поиск остановлен".into()); }
-        if !file_type.is_file() { continue; }
-        let path = entry.path();
-        if is_secret_attachment(&name.to_ascii_lowercase(), &path) {
-            return Err("В выбранной папке найден файл с возможными секретами; поиск остановлен".into());
-        }
-        let extension = path.extension().and_then(|part| part.to_str()).unwrap_or("").to_ascii_lowercase();
-        if !["txt", "md", "csv", "json", "yaml", "yml", "toml", "xml", "html", "css", "js", "jsx", "ts", "tsx", "rs", "py", "sql", "svg"].contains(&extension.as_str()) { continue; }
-        let safe_path = project_folder_file(db, project_id, &name)?;
-        let draft = prepare_attachment(&safe_path, 0)?;
-        scanned_bytes += draft.content.len();
-        if scanned_bytes > 1024 * 1024 { return Err("Поиск ограничен суммарным размером файлов 1 МиБ".into()); }
-        files_read.push(name.clone());
-        for (line_index, line) in draft.preview.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
-                if sources.len() < 8 {
-                    sources.push(AgentSource {
-                        relative_path: name.clone(),
-                        line: line_index + 1,
-                        excerpt: line.chars().take(500).collect(),
-                    });
-                }
-            }
-        }
-    }
-    Ok((files_read, sources))
-}
-
-fn search_result(files_read: &[String], sources: &[AgentSource]) -> serde_json::Value {
-    serde_json::json!({"files_read": files_read, "matches": sources.iter().map(|source| serde_json::json!({
-        "file": source.relative_path,
-        "line": source.line,
-        "excerpt": source.excerpt,
-    })).collect::<Vec<_>>()})
-}
-
 fn create_project_in_db(db: &Connection) -> rusqlite::Result<i64> {
     db.execute("INSERT INTO projects(title) VALUES('Новый проект')", [])?;
     Ok(db.last_insert_rowid())
@@ -1880,11 +1857,13 @@ fn history_for(db: &Connection, conversation_id: i64) -> Result<History, String>
         let json: String = row.get(1)?;
         Ok(SavedContext { assistant_id: row.get(0)?, context: serde_json::from_str(&json).map_err(|_| rusqlite::Error::InvalidQuery)? })
     }).map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
-    let mut statement = db.prepare("SELECT assistant_id, model_id, server_response_id, server_request_id, usage_json, error_code, http_status FROM attempts WHERE conversation_id=?1 ORDER BY id")
+    let mut statement = db.prepare("SELECT assistant_id, model_id, server_response_id, server_request_id, usage_json, error_code, http_status, id, agent_contract IS NOT NULL FROM attempts WHERE conversation_id=?1 ORDER BY id")
         .map_err(|e| e.to_string())?;
     let attempts = statement.query_map([conversation_id], |row| {
         let usage_json: Option<String> = row.get(4)?;
-        Ok(AttemptMeta { assistant_id: row.get(0)?, model_id: row.get(1)?, server_response_id: row.get(2)?,
+        let attempt_id = row.get(7)?;
+        let agent_run = if row.get::<_,bool>(8)? { agent_run::snapshot(&db, attempt_id, None)? } else { None };
+        Ok(AttemptMeta { attempt_id, agent_run, assistant_id: row.get(0)?, model_id: row.get(1)?, server_response_id: row.get(2)?,
             server_request_id: row.get(3)?, usage: usage_json.map(|json| serde_json::from_str(&json).map_err(|_| rusqlite::Error::InvalidQuery)).transpose()?,
             error_code: row.get(5)?, http_status: row.get(6)? })
     }).map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
@@ -1961,7 +1940,7 @@ fn delete_key(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 fn backup_history_to(db: &Connection, path: &Path) -> rusqlite::Result<()> {
-    let content = |db: &Connection| -> rusqlite::Result<[i64; 22]> {
+    let content = |db: &Connection| -> rusqlite::Result<[i64; 23]> {
         Ok([
             db.query_row("SELECT count(*) FROM conversations", [], |row| row.get(0))?,
             db.query_row("SELECT count(*) FROM messages", [], |row| row.get(0))?,
@@ -1984,6 +1963,7 @@ fn backup_history_to(db: &Connection, path: &Path) -> rusqlite::Result<()> {
             db.query_row("SELECT count(*) FROM scheduled_agent_runs", [], |row| row.get(0))?,
             db.query_row("SELECT count(*) FROM project_groups", [], |row| row.get(0))?,
             db.query_row("SELECT count(*) FROM projects WHERE group_id IS NOT NULL", [], |row| row.get(0))?,
+            db.query_row("SELECT count(*) FROM agent_run_steps", [], |row| row.get(0))?,
             db.query_row("PRAGMA user_version", [], |row| row.get(0))?,
         ])
     };
@@ -2156,7 +2136,11 @@ fn restore_history_from(db: &mut Connection, path: &Path) -> rusqlite::Result<()
     if version >= 17 { let _: i64 = source.query_row("SELECT count(*) FROM scheduled_agent_tasks", [], |row| row.get(0))?; }
     if version >= 18 { let _: i64 = source.query_row("SELECT count(*) FROM scheduled_agent_runs", [], |row| row.get(0))?; }
     if version >= 19 { let _: i64 = source.query_row("SELECT count(*) FROM project_groups", [], |row| row.get(0))?; let _: i64 = source.query_row("SELECT count(*) FROM projects WHERE group_id IS NOT NULL", [], |row| row.get(0))?; }
-    if integrity != "ok" || foreign_keys != 0 || !(1..=19).contains(&version) || conversations < 1 || invalid_pins != 0
+    if version >= 20 {
+        source.prepare("SELECT agent_key,agent_contract,post_count FROM attempts")?;
+        source.prepare("SELECT attempt_id,step_id,tool,status,result FROM agent_run_steps")?;
+    }
+    if integrity != "ok" || foreign_keys != 0 || !(1..=20).contains(&version) || conversations < 1 || invalid_pins != 0
         || (version >= 2 && !attachments_valid(&source)?) || (version >= 7 && !artifacts_valid(&source)?)
         || (version >= 11 && !project_materials_valid(&source)?)
         || (version >= 12 && !project_folders_valid(&source)?)
@@ -2244,10 +2228,10 @@ fn create_attempt_for_conversation(db: &mut Connection, conversation_id: i64, pr
 }
 
 fn create_attempt_for_conversation_with_agent_skill(db: &mut Connection, conversation_id: i64, prompt: &str, attachments: &[&PendingAttachment], model_id: &str, agent_mode: bool, scheduled_run_id: Option<i64>) -> rusqlite::Result<i64> {
-    create_attempt_for_source(db, conversation_id, prompt, attachments, model_id, agent_mode, scheduled_run_id, "simpleclaw")
+    create_attempt_for_source(db, conversation_id, prompt, attachments, model_id, agent_mode, scheduled_run_id, "simpleclaw", None)
 }
 
-fn create_attempt_for_source(db: &mut Connection, conversation_id: i64, prompt: &str, attachments: &[&PendingAttachment], model_id: &str, agent_mode: bool, scheduled_run_id: Option<i64>, source: &str) -> rusqlite::Result<i64> {
+fn create_attempt_for_source(db: &mut Connection, conversation_id: i64, prompt: &str, attachments: &[&PendingAttachment], model_id: &str, agent_mode: bool, scheduled_run_id: Option<i64>, source: &str, confirmed: Option<(&str, &PreparedContext)>) -> rusqlite::Result<i64> {
     let tx = db.transaction()?;
     let parent_id: Option<i64> = tx.query_row(
         "SELECT c.active_leaf_id FROM conversations c WHERE c.id=?1 AND c.archived=0 AND
@@ -2283,6 +2267,12 @@ fn create_attempt_for_source(db: &mut Connection, conversation_id: i64, prompt: 
         params![conversation_id, user_message_id],
     )?;
     let assistant_id = tx.last_insert_rowid();
+    if let Some((_, prepared)) = confirmed {
+        context.project_search_enabled = prepared.preview.project_search_enabled;
+        context.agent_materials = prepared.preview.agent_materials.clone();
+        context.agent_folder_name = prepared.preview.agent_folder_name.clone();
+        context.request_bytes = prepared.preview.request_bytes;
+    }
     if let Some(run_id) = scheduled_run_id {
         if !agent_mode || tx.execute("UPDATE scheduled_agent_runs SET assistant_id=?1 WHERE id=?2 AND assistant_id IS NULL
             AND EXISTS (SELECT 1 FROM scheduled_agent_tasks t WHERE t.id=task_id AND t.conversation_id=?3 AND t.prompt=?4)",
@@ -2298,6 +2288,13 @@ fn create_attempt_for_source(db: &mut Connection, conversation_id: i64, prompt: 
             context.catalog_fetched_at, serde_json::to_string(&context).map_err(|_| rusqlite::Error::InvalidQuery)?],
     )?;
     let attempt_id = tx.last_insert_rowid();
+    if let Some((key, prepared)) = confirmed {
+        let contract = serde_json::json!({"model":model_id, "scope":prepared.request.project_scope,
+            "tools":prepared.request.payload["tools"], "max_posts":agent_run::POST_LIMIT,
+            "materials":prepared.preview.agent_materials});
+        tx.execute("UPDATE attempts SET agent_key=?1,agent_contract=?2 WHERE id=?3",
+            params![key,contract.to_string(),attempt_id])?;
+    }
     tx.execute(
         "UPDATE conversations SET active_leaf_id=?1 WHERE id=?2",
         params![assistant_id, conversation_id],
@@ -2442,6 +2439,8 @@ fn context_for_source(db: &Connection, conversation_id: i64, leaf_id: Option<i64
         output_rubles_per_million: model.and_then(|model| model.output_rubles_per_million),
         messages, omitted_exchanges, bytes, request_bytes: 0,
         agent_sources: Vec::new(),
+        agent_materials: Vec::new(),
+        agent_folder_name: None,
         project_search_enabled: false,
         agent_files_read: Vec::new(),
         agent_skill: None,
@@ -2469,11 +2468,11 @@ fn apply_agent_skill(context: &mut ContextPreview, skill: Option<AgentSkill>) ->
 }
 
 const RECHECK_CONTEXT: &str = "Состав запроса изменился или не проверен. Проверьте контекст заново";
-static CONTEXT_CHECK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct CheckedRequest {
     payload: serde_json::Value,
     project_scope: Option<(i64, String)>,
+    materials: Vec<agent_excerpt::Material>,
 }
 
 struct PreparedContext {
@@ -2498,16 +2497,23 @@ fn prepare_context_for_source(db: &Connection, drafts: &[PendingAttachment], con
     let leaf_id: Option<i64> = db.query_row("SELECT c.active_leaf_id FROM conversations c WHERE c.id=?1 AND c.archived=0 AND
         (c.active_leaf_id IS NULL OR EXISTS (SELECT 1 FROM messages m WHERE m.id=c.active_leaf_id AND m.conversation_id=c.id))", [conversation_id], |row| row.get(0)).map_err(|_| "Беседа не найдена или в архиве")?;
     let mut selected = drafts.iter().filter(|draft| attachment_ids.contains(&draft.id)).cloned().collect::<Vec<_>>();
-    selected.extend(selected_project_materials(db, conversation_id, project_material_ids)?);
+    let materials = if agent_mode {
+        agent_excerpt::selected_materials(db, conversation_id, project_material_ids)?
+    } else {
+        selected.extend(selected_project_materials(db, conversation_id, project_material_ids)?);
+        Vec::new()
+    };
     let selected_refs = selected.iter().collect::<Vec<_>>();
     let mut preview = context_for_source(db, conversation_id, leaf_id, Some((prompt, &selected_refs)), model_id, source)?;
     if agent_mode {
         apply_agent_skill(&mut preview, get_agent_skill_in_db(db, conversation_id)?)?;
+        preview.agent_materials = materials.clone();
     }
     let project_search_enabled = agent_mode && db.query_row(
         "SELECT EXISTS(SELECT 1 FROM conversations c JOIN project_folders f ON f.project_id=c.project_id WHERE c.id=?1 AND c.archived=0)",
         [conversation_id], |row| row.get::<_, bool>(0),
     ).map_err(|_| "Не удалось проверить папку проекта")?;
+    let project_search_enabled = project_search_enabled || !materials.is_empty();
     preview.project_search_enabled = project_search_enabled;
     let payload = with_agent_tools(chat_payload(db, &preview, Some((prompt, &selected_refs)))?, agent_mode, project_search_enabled)?;
     preview.request_bytes = serde_json::to_vec(&payload).map_err(|_| "Не удалось собрать запрос")?.len();
@@ -2517,6 +2523,10 @@ fn prepare_context_for_source(db: &Connection, drafts: &[PendingAttachment], con
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).map_err(|_| "Беседа не найдена или в архиве")?;
     if project_archived == Some(true) { return Err("Проект в архиве".into()); }
+    if agent_mode {
+        preview.agent_folder_name = folder.as_deref().and_then(|path| Path::new(path).file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+    }
     // Include identity even when a different project/branch produces identical messages.
     let fingerprint = Sha256::digest(serde_json::to_vec(&serde_json::json!({
         "conversation": conversation_id, "leaf": leaf_id, "project": project_id, "folder": folder,
@@ -2524,7 +2534,7 @@ fn prepare_context_for_source(db: &Connection, drafts: &[PendingAttachment], con
         "preview": preview, "payload": payload,
         "files": selected.iter().map(|file| (&file.name, &file.mime, format!("{:x}", Sha256::digest(&file.content)))).collect::<Vec<_>>(),
     })).map_err(|_| "Не удалось собрать запрос")?).to_vec();
-    Ok(PreparedContext { preview, selected, request: CheckedRequest { payload, project_scope: project_id.zip(folder) }, fingerprint })
+    Ok(PreparedContext { preview, selected, request: CheckedRequest { payload, project_scope: project_id.zip(folder), materials }, fingerprint })
 }
 
 #[cfg(test)]
@@ -2538,7 +2548,7 @@ fn check_context_for_source(state: &AppState, conversation_id: i64, prompt: &str
     let mut checked = state.checked_context.lock().map_err(|_| "Проверка контекста занята")?;
     *checked = None;
     let mut prepared = prepare_context_for_source(&db, &drafts, conversation_id, prompt, attachment_ids, project_material_ids, model_id, agent_mode, source)?;
-    let id = CONTEXT_CHECK_SEQUENCE.fetch_add(1, Ordering::SeqCst).to_string();
+    let id: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0)).map_err(|_| "Не удалось создать подтверждение")?;
     *checked = Some((id.clone(), prepared.fingerprint));
     prepared.preview.confirmation_id = Some(id);
     Ok(prepared.preview)
@@ -2606,6 +2616,9 @@ fn finish(db: &Connection, attempt_id: i64, status: &str) -> rusqlite::Result<()
         "UPDATE attempts SET status=?1 WHERE id=?2",
         params![status, attempt_id],
     )?;
+    tx.execute("UPDATE attempts SET last_seq=last_seq+1 WHERE id=?1 AND agent_contract IS NOT NULL", [attempt_id])?;
+    tx.execute("UPDATE agent_run_steps SET status=?1 WHERE attempt_id=?2 AND status='running'",
+        params![if status == "failed" { "failed" } else { "interrupted" },attempt_id])?;
     tx.commit()
 }
 
@@ -2692,7 +2705,7 @@ fn run_stream(db: Db, active: Arc<Mutex<Option<(i64, Arc<AtomicBool>)>>>, cancel
         status = "stopped";
     }
     let _ = finish(&db.lock().unwrap(), attempt_id, status);
-    let _ = on_event.send(StreamEvent::End { attempt_id, status: status.to_string(), error_code: None, request_id: None, http_status: None });
+    let _ = on_event.send(StreamEvent::End { attempt_id, seq, status: status.to_string(), error_code: None, request_id: None, http_status: None });
     let mut current = active.lock().unwrap();
     if current.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
         *current = None;
@@ -2748,17 +2761,6 @@ fn record_stream_metadata(db: &Db, attempt_id: i64, response_id: Option<&str>, r
     }
 }
 
-fn save_agent_sources(db: &Db, attempt_id: i64, files_read: Vec<String>, sources: Vec<AgentSource>) -> Result<(), String> {
-    let connection = db.lock().map_err(|_| "DATABASE_ERROR")?;
-    let context_json: String = connection.query_row("SELECT context_json FROM attempts WHERE id=?1", [attempt_id], |row| row.get(0)).map_err(|_| "DATABASE_ERROR")?;
-    let mut context: ContextPreview = serde_json::from_str(&context_json).map_err(|_| "DATABASE_ERROR")?;
-    context.agent_sources = sources;
-    context.agent_files_read = files_read;
-    let updated = connection.execute("UPDATE attempts SET context_json=?1 WHERE id=?2", params![serde_json::to_string(&context).map_err(|_| "DATABASE_ERROR")?, attempt_id]).map_err(|_| "DATABASE_ERROR")?;
-    if updated == 0 { return Err("DATABASE_ERROR".into()); }
-    Ok(())
-}
-
 fn process_http_event(db: &Db, attempt_id: i64, seq: &mut i64, data: &str, calls: &mut PendingToolCalls, on_event: &Channel<StreamEvent>) -> Result<bool, String> {
     if data == "[DONE]" { return Ok(true); }
     let value: serde_json::Value = serde_json::from_str(data).map_err(|_| "INVALID_SSE")?;
@@ -2785,7 +2787,10 @@ fn process_http_event(db: &Db, attempt_id: i64, seq: &mut i64, data: &str, calls
         for delta in deltas {
             let index = delta.get("index").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
             let call = calls.calls.entry(index).or_default();
-            if let Some(id) = delta.get("id").and_then(serde_json::Value::as_str) { call.id = Some(id.to_owned()); }
+            if let Some(id) = delta.get("id").and_then(serde_json::Value::as_str) {
+                if call.id.as_ref().is_some_and(|old| old != id) { return Err("INVALID_TOOL_CALL".into()); }
+                call.id = Some(id.to_owned());
+            }
             if let Some(name) = delta.pointer("/function/name").and_then(serde_json::Value::as_str) { call.name.push_str(name); }
             if let Some(arguments) = delta.pointer("/function/arguments").and_then(serde_json::Value::as_str) { call.arguments.push_str(arguments); }
         }
@@ -2808,6 +2813,7 @@ async fn run_http_stream(db: Db, active: Arc<Mutex<Option<(i64, Arc<AtomicBool>)
     let mut error_code = None;
     let mut request_id = None;
     let mut http_status = None;
+    let mut seq = 0;
     let result: Result<(), String> = async {
         let context_json: String = db.lock().map_err(|_| "DATABASE_ERROR")?
             .query_row("SELECT context_json FROM attempts WHERE id=?1", [attempt_id], |row| row.get(0)).map_err(|_| "DATABASE_ERROR")?;
@@ -2842,21 +2848,26 @@ async fn run_http_stream(db: Db, active: Arc<Mutex<Option<(i64, Arc<AtomicBool>)
             with_agent_tools(chat_payload(&connection, &context, None)?, agent_mode, project_search_enabled)?
         };
         let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(8))
-            .read_timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none());
+            .read_timeout(Duration::from_secs(30)).retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none());
         if context.model_source == "ollama" { builder = builder.no_proxy(); }
         let client = builder.build().map_err(|_| "HTTP_CLIENT_ERROR")?;
         let mut payload = payload;
         let mut total_usage = None;
-        let mut seq = 0;
-        for turn in 0..=1 {
+        let mut excerpts = agent_excerpt::Sources::selected(attempt_id,
+            checked_payload.as_ref().map(|request| request.materials.as_slice()).unwrap_or_default());
+        if agent_mode { agent_run::progress(&db, attempt_id, &mut seq, agent_run::Progress::Start, &on_event)?; }
+        for turn in 0..agent_run::POST_LIMIT {
             if cancel.load(Ordering::SeqCst) { status = "stopped"; return Ok(()); }
             let mut request = client.post(url).json(&payload);
             if context.model_source != "ollama" { request = request.bearer_auth(&key); }
+            if agent_mode && !agent_run::record_post(&db, attempt_id, &cancel)? {
+                status = "stopped"; return Ok(());
+            }
             let mut pending = Box::pin(request.send());
             let mut response = loop {
-                if cancel.load(Ordering::SeqCst) { status = "stopped"; return Ok(()); }
                 match tokio::time::timeout(Duration::from_millis(250), &mut pending).await {
                     Ok(result) => break result.map_err(|_| if context.model_source == "ollama" { "OLLAMA_UNAVAILABLE" } else { "NETWORK_RESULT_UNKNOWN" })?,
+                    Err(_) if cancel.load(Ordering::SeqCst) => { status = "stopped"; return Ok(()); }
                     Err(_) => continue,
                 }
             };
@@ -2917,43 +2928,22 @@ async fn run_http_stream(db: Db, active: Arc<Mutex<Option<(i64, Arc<AtomicBool>)
                 if terminated || status == "stopped" { break; }
             }
             total_usage = calls.usage;
-            if !terminated || status == "stopped" { return Ok(()); }
+            if status == "stopped" { return Ok(()); }
+            if !terminated { return if agent_mode { Err("NETWORK_RESULT_UNKNOWN".into()) } else { Ok(()) }; }
             if calls.calls.is_empty() { status = "completed"; return Ok(()); }
-            if !agent_mode || turn != 0 || calls.calls.len() != 1 { status = "failed"; return Err("TOOL_LOOP_LIMIT".into()); }
+            if !agent_mode || turn >= agent_run::POST_LIMIT - 1 || calls.calls.len() != 1 { status = "failed"; return Err("TOOL_LOOP_LIMIT".into()); }
             let call = calls.calls.into_iter().next().map(|(_, call)| call).ok_or("INVALID_TOOL_CALL")?;
-            let id = match call.id { Some(id) => id, None => { status = "failed"; return Err("INVALID_TOOL_CALL".into()); } };
-            let result = match call.name.as_str() {
-                "calculate" => match run_calculator_tool(&call.arguments) {
-                    Ok(result) => result,
-                    Err(code) => { status = "failed"; return Err(code); }
-                },
-                "search_project" if project_search_enabled => {
-                    let arguments: serde_json::Value = serde_json::from_str(&call.arguments).map_err(|_| { status = "failed"; "INVALID_TOOL_ARGUMENTS" })?;
-                    let query = arguments.get("query").and_then(serde_json::Value::as_str).ok_or_else(|| { status = "failed"; "INVALID_TOOL_ARGUMENTS" })?;
-                    let (files_read, sources) = {
-                        let connection = db.lock().map_err(|_| "DATABASE_ERROR")?;
-                        if let Some(request) = &checked_payload {
-                            let scope: Option<(i64, String)> = connection.query_row(
-                                "SELECT c.project_id, f.path FROM attempts a JOIN conversations c ON c.id=a.conversation_id
-                                 JOIN projects p ON p.id=c.project_id JOIN project_folders f ON f.project_id=c.project_id
-                                 WHERE a.id=?1 AND c.archived=0 AND p.archived=0", [attempt_id],
-                                |row| Ok((row.get(0)?, row.get(1)?)),
-                            ).optional().map_err(|_| "DATABASE_ERROR")?;
-                            if scope != request.project_scope { status = "failed"; return Err("PROJECT_SCOPE_CHANGED".into()); }
-                        }
-                        let conversation_id: i64 = connection.query_row("SELECT conversation_id FROM attempts WHERE id=?1", [attempt_id], |row| row.get(0)).map_err(|_| "DATABASE_ERROR")?;
-                        search_project_files(&connection, conversation_id, query).map_err(|code| { status = "failed"; code })?
-                    };
-                    let result = search_result(&files_read, &sources);
-                    save_agent_sources(&db, attempt_id, files_read, sources).map_err(|code| { status = "failed"; code })?;
-                    result
-                }
-                _ => { status = "failed"; return Err("UNKNOWN_TOOL".into()); }
-            };
+            let id = call.id.filter(|id| !id.trim().is_empty() && id.len() <= 256)
+                .ok_or_else(|| { status = "failed"; "INVALID_TOOL_CALL" })?;
+            let result = agent_run::execute(&db, attempt_id, &id, &call.name, &call.arguments, &cancel,
+                &mut excerpts, project_search_enabled, checked_payload.as_ref(), &mut seq, &on_event)
+                .map_err(|code| { status = "failed"; code })?;
+            let Some(result) = result else { status = "stopped"; return Ok(()); };
             let messages = payload.get_mut("messages").and_then(serde_json::Value::as_array_mut).ok_or("INVALID_REQUEST")?;
             messages.push(serde_json::json!({"role":"assistant","content":null,"tool_calls":[{"id":id.clone(),"type":"function","function":{"name":call.name,"arguments":call.arguments}}]}));
             messages.push(serde_json::json!({"role":"tool","tool_call_id":id,"content":result.to_string()}));
-            if let Some(request) = payload.as_object_mut() {
+            if turn == agent_run::POST_LIMIT - 2 {
+                let request = payload.as_object_mut().ok_or("INVALID_REQUEST")?;
                 request.remove("tools");
                 request.remove("tool_choice");
             }
@@ -2964,11 +2954,16 @@ async fn run_http_stream(db: Db, active: Arc<Mutex<Option<(i64, Arc<AtomicBool>)
     if let Err(code) = result { error_code = Some(code); }
     if cancel.load(Ordering::SeqCst) && status != "completed" { status = "stopped"; }
     record_stream_metadata(&db, attempt_id, None, request_id.as_deref(), None, error_code.as_deref());
-    if let Ok(db) = db.lock() { let _ = finish(&db, attempt_id, status); }
+    if db.lock().ok().is_some_and(|connection| finish(&connection, attempt_id, status).is_ok()) {
+        if agent_mode { seq += 1; }
+    } else {
+        status = "failed";
+        error_code = Some("DATABASE_ERROR".into());
+    }
     if let Ok(mut current) = active.lock() {
         if current.as_ref().is_some_and(|(id, _)| *id == attempt_id) { *current = None; }
     }
-    let _ = on_event.send(StreamEvent::End { attempt_id, status: status.into(), error_code, request_id, http_status });
+    let _ = on_event.send(StreamEvent::End { attempt_id, seq, status: status.into(), error_code, request_id, http_status });
 }
 
 #[tauri::command]
@@ -2986,7 +2981,7 @@ fn start_ollama(state: &AppState, on_event: Channel<StreamEvent>, conversation_i
         let prepared = prepare_context_for_source(&db, &drafts, conversation_id, prompt, attachment_ids, project_material_ids, model_id, false, "ollama")?;
         consume_context_check(state, confirmation_id, &prepared)?;
         let selected = prepared.selected.iter().collect::<Vec<_>>();
-        let attempt_id = create_attempt_for_source(&mut db, conversation_id, prompt.trim(), &selected, model_id, false, None, "ollama")
+        let attempt_id = create_attempt_for_source(&mut db, conversation_id, prompt.trim(), &selected, model_id, false, None, "ollama", None)
             .map_err(|_| "Не удалось сохранить локальный запрос")?;
         drafts.retain(|draft| !attachment_ids.contains(&draft.id));
         (attempt_id, prepared.request)
@@ -3049,6 +3044,13 @@ fn retry_from_original(state: &AppState, on_event: Channel<StreamEvent>, convers
 fn start_remote(state: &AppState, on_event: Channel<StreamEvent>, conversation_id: i64, prompt: Option<&str>, retry_id: Option<i64>, attachment_ids: &[i64], project_material_ids: &[i64], model_id: &str, agent_mode: bool, scheduled_run_id: Option<i64>, confirmation_id: Option<&str>) -> Result<i64, String> {
     if model_id == "local-mock" { return Err("Выберите модель SimpleClaw".into()); }
     let mut active = state.active.lock().map_err(|_| "Запрос занят")?;
+    if agent_mode {
+        let db = state.db.lock().map_err(|_| "База занята")?;
+        if let Some(id) = db.query_row("SELECT id FROM attempts WHERE agent_key=?1 AND conversation_id=?2",
+            params![confirmation_id,conversation_id], |row| row.get(0)).optional().map_err(|_| "База занята")? {
+            return Ok(id);
+        }
+    }
     if active.is_some() { return Err("Дождитесь завершения текущего ответа".into()); }
     let (attempt_id, key, checked_payload) = {
         let mut drafts = state.drafts.lock().map_err(|_| "Список файлов занят")?;
@@ -3074,7 +3076,8 @@ fn start_remote(state: &AppState, on_event: Channel<StreamEvent>, conversation_i
         } else {
             let prepared = prepared.as_ref().unwrap();
             let selected = prepared.selected.iter().collect::<Vec<_>>();
-            let attempt_id = create_attempt_for_conversation_with_agent_skill(&mut db, conversation_id, prompt.unwrap(), &selected, model_id, agent_mode, scheduled_run_id).map_err(|_| "Не удалось собрать контекст, задачу или файлы")?;
+            let confirmed = if agent_mode { Some((confirmation_id.ok_or(RECHECK_CONTEXT)?, prepared)) } else { None };
+            let attempt_id = create_attempt_for_source(&mut db, conversation_id, prompt.unwrap(), &selected, model_id, agent_mode, scheduled_run_id, "simpleclaw", confirmed).map_err(|_| "Не удалось собрать контекст, задачу или файлы")?;
             drafts.retain(|draft| !attachment_ids.contains(&draft.id));
             attempt_id
         };
@@ -3088,8 +3091,15 @@ fn start_remote(state: &AppState, on_event: Channel<StreamEvent>, conversation_i
 }
 
 #[tauri::command]
-fn stop_generation(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some((_, cancel)) = state.active.lock().map_err(|e| e.to_string())?.as_ref() {
+fn get_agent_run(attempt_id: i64, after_seq: Option<i64>, state: State<'_, AppState>) -> Result<Option<agent_run::Snapshot>, String> {
+    let db = state.db.lock().map_err(|_| "База занята")?;
+    agent_run::snapshot(&db, attempt_id, after_seq).map_err(|_| "Не удалось прочитать ход агента".into())
+}
+
+#[tauri::command]
+fn stop_generation(attempt_id: Option<i64>, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some((id, cancel)) = state.active.lock().map_err(|e| e.to_string())?.as_ref() {
+        if attempt_id.is_some_and(|expected| expected != *id) { return Err("Попытка уже завершена".into()); }
         cancel.store(true, Ordering::SeqCst);
     }
     Ok(())
@@ -3131,7 +3141,7 @@ pub fn run() {
                 };
             }
         })
-        .invoke_handler(tauri::generate_handler![list_history, list_conversations, search_conversations, set_conversation_pinned, list_projects, list_project_groups, create_project_group, rename_project_group, delete_project_group, move_project_to_group, create_project, rename_project, archive_project, move_conversation, list_project_materials, preview_project_material, save_project_material, choose_project_folder, list_project_folder, preview_project_file, save_project_folder_material, create_conversation, rename_conversation, archive_conversation, start_ollama_generation, start_generation, retry_generation, select_branch, stop_generation, save_key, delete_key, key_status, create_backup, list_backups, restore_backup, pick_text_attachment, pick_image_attachment, accept_dropped_files, capture_window_snapshot, add_captured_snapshot, remove_text_attachment, list_models, list_ollama_models, list_model_categories, set_model_category, refresh_models, preview_context, get_response_style, set_response_style, list_scheduled_agent_tasks, create_scheduled_agent_task, stop_scheduled_agent_task, prepare_scheduled_agent_task, list_scheduled_agent_runs, mark_scheduled_agent_run_notified, get_scheduled_agent_result, get_agent_board, add_agent_plan_step, complete_agent_plan_step, add_agent_queue_item, add_agent_steering_note, mark_agent_input_submitted, get_agent_skill, set_agent_skill, generate_image, save_generated_image, transcribe_audio, create_artifact, export_artifact])
+        .invoke_handler(tauri::generate_handler![list_history, list_conversations, search_conversations, set_conversation_pinned, list_projects, list_project_groups, create_project_group, rename_project_group, delete_project_group, move_project_to_group, create_project, rename_project, archive_project, move_conversation, list_project_materials, preview_project_material, save_project_material, choose_project_folder, list_project_folder, preview_project_file, save_project_folder_material, create_conversation, rename_conversation, archive_conversation, start_ollama_generation, start_generation, retry_generation, select_branch, stop_generation, get_agent_run, save_key, delete_key, key_status, create_backup, list_backups, restore_backup, pick_text_attachment, pick_image_attachment, accept_dropped_files, capture_window_snapshot, add_captured_snapshot, remove_text_attachment, list_models, list_ollama_models, list_model_categories, set_model_category, refresh_models, preview_context, get_response_style, set_response_style, list_scheduled_agent_tasks, create_scheduled_agent_task, stop_scheduled_agent_task, prepare_scheduled_agent_task, list_scheduled_agent_runs, mark_scheduled_agent_run_notified, get_scheduled_agent_result, get_agent_board, add_agent_plan_step, complete_agent_plan_step, add_agent_queue_item, add_agent_steering_note, mark_agent_input_submitted, get_agent_skill, set_agent_skill, generate_image, save_generated_image, transcribe_audio, create_artifact, export_artifact])
         .run(tauri::generate_context!())
         .expect("Tauri app failed");
 }
@@ -3171,7 +3181,9 @@ mod tests {
         init_db(&old).unwrap();
         let project = create_project_in_db(&old).unwrap();
         move_conversation_in_db(&old, 1, Some(project)).unwrap();
-        old.execute_batch("ALTER TABLE projects DROP COLUMN group_id; DROP TABLE project_groups; PRAGMA user_version=18;").unwrap();
+        old.execute_batch("DROP TABLE agent_run_steps; DROP INDEX attempts_agent_key;
+            ALTER TABLE attempts DROP COLUMN agent_key; ALTER TABLE attempts DROP COLUMN agent_contract;
+            ALTER TABLE attempts DROP COLUMN post_count; ALTER TABLE projects DROP COLUMN group_id; DROP TABLE project_groups; PRAGMA user_version=18;").unwrap();
         drop(old);
         let mut db = Connection::open_in_memory().unwrap();
         init_db(&db).unwrap();
@@ -3623,6 +3635,9 @@ mod tests {
         connection.execute("INSERT INTO model_catalog_snapshots(fetched_at, source, data_json) VALUES(100, 'test', ?1)",
             [serde_json::to_string(&catalog).unwrap()]).unwrap();
         let id = create_attempt_for_model(&mut connection, "Ответь одним словом: проверка.", &[], model_id).unwrap();
+        if model_id == VERIFIED_TOOL_MODEL_ID {
+            connection.execute("UPDATE attempts SET agent_contract='{}' WHERE id=?1", [id]).unwrap();
+        }
         (Arc::new(Mutex::new(connection)), id)
     }
 
@@ -3658,12 +3673,189 @@ mod tests {
     }
 
     #[test]
-    fn agent_search_tool_completes_two_turn_loop_against_local_server() {
+    fn agent_run_repeated_start_reuses_committed_attempt_after_restart() {
+        let mut state = context_test_state();
+        let (db, _) = http_attempt_for(VERIFIED_TOOL_MODEL_ID);
+        state.db = db;
+        let preview = check_context(&state, 1, "question", &[], &[], VERIFIED_TOOL_MODEL_ID, true).unwrap();
+        let key = preview.confirmation_id.unwrap();
+        let id = {
+            let mut db = state.db.lock().unwrap();
+            let prepared = prepare_context(&db, &[], 1, "question", &[], &[], VERIFIED_TOOL_MODEL_ID, true).unwrap();
+            consume_context_check(&state, Some(&key), &prepared).unwrap();
+            let id = create_attempt_for_source(&mut db, 1, "question", &[], VERIFIED_TOOL_MODEL_ID, true, None, "simpleclaw", Some((&key,&prepared))).unwrap();
+            append_delta(&mut db, id, 1, "partial").unwrap();
+            db.execute("UPDATE attempts SET post_count=1 WHERE id=?1", [id]).unwrap();
+            db.execute("INSERT INTO agent_run_steps VALUES(?1,'call','calculate','running',NULL)", [id]).unwrap();
+            init_db(&db).unwrap();
+            id
+        };
+        let replay = start_remote(&state, Channel::new(|_| Ok(())), 1, Some("question"), None, &[], &[],
+            VERIFIED_TOOL_MODEL_ID, true, None, Some(&key)).unwrap();
+        assert_eq!(replay, id);
+        let db = state.db.lock().unwrap();
+        let snapshot = serde_json::to_value(agent_run::snapshot(&db, id, Some(1)).unwrap()).unwrap();
+        assert_eq!(snapshot["text"], "partial");
+        assert_eq!(snapshot["post_count"], 1);
+        assert_eq!(snapshot["status"], "interrupted");
+        assert_eq!(snapshot["steps"][0]["status"], "interrupted");
+        assert_eq!(db.query_row("SELECT error_code FROM attempts WHERE id=?1", [id], |row| row.get::<_,String>(0)).unwrap(), "NETWORK_RESULT_UNKNOWN");
+    }
+
+    #[test]
+    fn agent_run_direct_answer_and_unknown_eof_restore_partial_text() {
+        for (tail, expected_status, expected_code) in [("data: [DONE]\n\n", "completed", None), ("", "interrupted", Some("NETWORK_RESULT_UNKNOWN"))] {
+            let (db, id) = http_attempt_for(VERIFIED_TOOL_MODEL_ID);
+            let body = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\n{tail}");
+            let (url, server) = local_response("200 OK", &body);
+            tauri::async_runtime::block_on(run_http_stream(db.clone(), Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)), id,
+                VERIFIED_TOOL_MODEL_ID.into(), "synthetic-key".into(), &url, true, None, Channel::new(|_| Ok(()))));
+            server.join().unwrap();
+            let db = db.lock().unwrap();
+            let snapshot = serde_json::to_value(agent_run::snapshot(&db, id, Some(0)).unwrap()).unwrap();
+            assert_eq!(snapshot["text"], "partial");
+            assert_eq!(snapshot["steps"], serde_json::json!([]));
+            assert_eq!(snapshot["seq"], 3);
+            assert_eq!(snapshot["post_count"], 1);
+            assert_eq!(snapshot["status"], expected_status);
+            let code: Option<String> = db.query_row("SELECT error_code FROM attempts WHERE id=?1", [id], |row| row.get(0)).unwrap();
+            assert_eq!(code.as_deref(), expected_code);
+            assert!(agent_run::snapshot(&db, id, Some(3)).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn agent_run_stops_between_steps_and_rejects_duplicate_call_ids() {
+        use std::io::Write;
+        for stop in [true, false] {
+            let (db, id) = http_attempt_for(VERIFIED_TOOL_MODEL_ID);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_on_step = cancel.clone();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let received = events.clone();
+            let channel = Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                    let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    if stop && event["data"]["kind"] == "step_end" { cancel_on_step.store(true, Ordering::SeqCst); }
+                    received.lock().unwrap().push((event["event"].clone(), event["data"]["seq"].clone()));
+                }
+                Ok(())
+            });
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let expected_posts = if stop {1} else {2};
+            let server = std::thread::spawn(move || {
+                let event = serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"same","function":{"name":"calculate","arguments":r#"{"operation":"add","a":20,"b":22}"#}}]}}]});
+                let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                for _ in 0..expected_posts {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut request = [0; 8192];
+                    assert!(socket.read(&mut request).unwrap() > 0);
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            tauri::async_runtime::block_on(run_http_stream(db.clone(), Arc::new(Mutex::new(None)), cancel, id,
+                VERIFIED_TOOL_MODEL_ID.into(), "synthetic-key".into(), &url, true, None, channel));
+            server.join().unwrap();
+            let db = db.lock().unwrap();
+            let snapshot = serde_json::to_value(agent_run::snapshot(&db,id,None).unwrap()).unwrap();
+            assert_eq!(snapshot["steps"].as_array().unwrap().len(), 1);
+            assert_eq!(snapshot["steps"][0]["result"]["result"], 42.0);
+            assert_eq!(snapshot["status"], if stop { "stopped" } else { "failed" });
+            assert_eq!(snapshot["post_count"], expected_posts);
+            assert_eq!(serde_json::to_value(&*events.lock().unwrap()).unwrap(), serde_json::json!([["agent",1],["agent",2],["agent",3],["end",4]]));
+            if !stop {
+                assert_eq!(db.query_row("SELECT error_code FROM attempts WHERE id=?1", [id], |row| row.get::<_,String>(0)).unwrap(), "DUPLICATE_TOOL_CALL");
+            }
+        }
+    }
+
+    #[test]
+    fn calculator_returns_result_to_model_and_saves_final_answer() {
+        use std::io::{BufRead, BufReader, Write};
+        let (db, id) = http_attempt_for(VERIFIED_TOOL_MODEL_ID);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for turn in 0..2 {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = BufReader::new(socket);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /v1/chat/completions "));
+                let mut length = None;
+                loop {
+                    line.clear();
+                    assert!(request.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.unwrap()];
+                request.read_exact(&mut body).unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["model"], VERIFIED_TOOL_MODEL_ID);
+                let delta = if turn == 0 {
+                    let tools = payload["tools"].as_array().unwrap();
+                    assert_eq!(tools.len(), 1);
+                    assert_eq!(tools[0]["function"]["name"], "calculate");
+                    serde_json::json!({"tool_calls": [{"index": 0, "id": "calc-1", "type": "function", "function": {
+                        "name": "calculate", "arguments": r#"{"operation":"multiply","a":37,"b":19}"#
+                    }}]})
+                } else {
+                    assert_eq!(payload["tools"][0]["function"]["name"], "calculate");
+                    let messages = payload["messages"].as_array().unwrap();
+                    assert_eq!(messages[messages.len() - 2]["tool_calls"][0]["id"], "calc-1");
+                    let result = messages.last().unwrap();
+                    assert_eq!(result["role"], "tool");
+                    assert_eq!(result["tool_call_id"], "calc-1");
+                    assert_eq!(serde_json::from_str::<serde_json::Value>(result["content"].as_str().unwrap()).unwrap(), serde_json::json!({"result": 703.0}));
+                    serde_json::json!({"content": "Результат: 703."})
+                };
+                let event = serde_json::json!({"choices": [{"delta": delta}]});
+                let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                write!(request.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        tauri::async_runtime::block_on(run_http_stream(db.clone(), Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)), id,
+            VERIFIED_TOOL_MODEL_ID.into(), "synthetic-key".into(), &url, true, None, Channel::new(|_| Ok(()))));
+        let (content, status): (String, String) = db.lock().unwrap().query_row(
+            "SELECT m.content,a.status FROM messages m JOIN attempts a ON a.assistant_id=m.id WHERE a.id=?1", [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!((content.as_str(), status.as_str()), ("Результат: 703.", "completed"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn agent_material_preview_sends_only_name_version_and_reference() {
+        let (db, _) = http_attempt_for(VERIFIED_TOOL_MODEL_ID);
+        let db = db.lock().unwrap();
+        let project = create_project_in_db(&db).unwrap();
+        move_conversation_in_db(&db, 1, Some(project)).unwrap();
+        let material = save_project_material_in_db(&db, project, &PendingAttachment {
+            id: 1, name: "plan.md".into(), mime: "text/plain".into(), content: b"private body".to_vec(), preview: "private body".into(),
+        }).unwrap();
+        let prepared = prepare_context(&db, &[], 1, "Read the plan", &[], &[material.id], VERIFIED_TOOL_MODEL_ID, true).unwrap();
+        assert!(prepared.preview.project_search_enabled);
+        assert!(prepared.selected.is_empty());
+        assert!(!prepared.request.payload.to_string().contains("private body"));
+        let descriptor = prepared.request.materials[0].descriptor();
+        let serialized = prepared.request.payload["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(serialized).unwrap()["selected_materials"][0], descriptor);
+        assert_eq!(descriptor["name"], "plan.md");
+    }
+
+    #[test]
+    fn agent_search_and_excerpt_complete_three_posts_against_local_server() {
         use std::io::Write;
         let root = std::env::temp_dir().join(format!("ai-desktop-agent-loop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("README.md"), "The release date is 2030-01-02.").unwrap();
+        std::fs::write(root.join("README.md"), "ВЫПУСК-17\nEditorial plan\nDeadline: 2030-01-02").unwrap();
         let (db, id) = http_attempt_for(VERIFIED_TOOL_MODEL_ID);
         {
             let connection = db.lock().unwrap();
@@ -3676,43 +3868,72 @@ mod tests {
             let context: String = connection.query_row("SELECT context_json FROM attempts WHERE id=?1", [id], |row| row.get(0)).unwrap();
             let context: ContextPreview = serde_json::from_str(&context).unwrap();
             let scope = connection.query_row("SELECT project_id,path FROM project_folders", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-            CheckedRequest { payload: with_agent_tools(chat_payload(&connection, &context, None).unwrap(), true, true).unwrap(), project_scope: Some(scope) }
+            CheckedRequest { payload: with_agent_tools(chat_payload(&connection, &context, None).unwrap(), true, true).unwrap(), project_scope: Some(scope), materials: vec![] }
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
-        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"Checking. \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-search\",\"type\":\"function\",\"function\":{\"name\":\"search_project\",\"arguments\":\"{\\\"query\\\":\\\"release date\\\"}\"}}]}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n";
-        let second = "data: {\"choices\":[{\"delta\":{\"content\":\"The release date is 2030-01-02.\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8,\"total_tokens\":28}}\n\ndata: [DONE]\n\n";
         let server = std::thread::spawn(move || {
-            for (turn, body) in [first, second].into_iter().enumerate() {
-                let (mut socket, _) = listener.accept().unwrap();
+            use std::io::{BufRead, BufReader};
+            for turn in 0..3 {
+                let (socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                let mut request = [0u8; 16384];
-                let size = socket.read(&mut request).unwrap();
-                let request = String::from_utf8_lossy(&request[..size]);
-                assert!(request.starts_with("POST /v1/chat/completions"));
-                if turn == 0 { assert!(request.contains("search_project")); }
-                if turn == 1 {
-                    assert!(request.contains("The release date is 2030-01-02."));
-                    assert!(request.contains("\"content\":null,\"role\":\"assistant\""));
+                let mut request = BufReader::new(socket);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(request.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
                 }
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                socket.write_all(response.as_bytes()).unwrap();
+                let mut bytes = vec![0; length.unwrap()];
+                request.read_exact(&mut bytes).unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let call = |id: &str, name: &str, args: serde_json::Value| serde_json::json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]});
+                let mut body = String::new();
+                let delta = if turn == 0 {
+                    assert!(!payload.to_string().contains("2030-01-02"));
+                    body.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"Checking. \"}}]}\n\n");
+                    call("search-1", "search_project", serde_json::json!({"query":"ВЫПУСК-17"}))
+                } else {
+                    let last = payload["messages"].as_array().unwrap().last().unwrap();
+                    let result: serde_json::Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    if turn == 1 {
+                        assert!(!payload.to_string().contains("2030-01-02"));
+                        let found = &result["matches"][0];
+                        assert_eq!(found["excerpt"],"ВЫПУСК-17");
+                        call("read-1", "read_excerpt", serde_json::json!({"source_ref":found["source_ref"],"first_line":3,"max_lines":1}))
+                    } else {
+                        assert!(payload.get("tools").is_none());
+                        assert_eq!(result["text"],"Deadline: 2030-01-02");
+                        serde_json::json!({"content": "The release date is 2030-01-02."})
+                    }
+                };
+                let event = serde_json::json!({"choices":[{"delta":delta}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}});
+                body.push_str(&format!("data: {event}\n\ndata: [DONE]\n\n"));
+                write!(request.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
         });
         tauri::async_runtime::block_on(run_http_stream(db.clone(), Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)), id,
             VERIFIED_TOOL_MODEL_ID.into(), "synthetic-key".into(), &url, true, Some(checked), Channel::new(|_| Ok(()))));
         server.join().unwrap();
+        std::fs::write(root.join("README.md"), "replaced").unwrap();
         let connection = db.lock().unwrap();
         let (content, status, usage, last_seq): (String, String, String, i64) = connection.query_row(
             "SELECT m.content,a.status,a.usage_json,a.last_seq FROM messages m JOIN attempts a ON a.assistant_id=m.id WHERE a.id=?1", [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).unwrap();
-        assert_eq!((content.as_str(), status.as_str(), last_seq), ("Checking. The release date is 2030-01-02.", "completed", 2));
+        assert_eq!((content.as_str(), status.as_str(), last_seq), ("Checking. The release date is 2030-01-02.", "completed", 8));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&usage).unwrap()["total_tokens"], 42);
         let sources: String = connection.query_row("SELECT context_json FROM attempts WHERE id=?1", [id], |row| row.get(0)).unwrap();
         let context: ContextPreview = serde_json::from_str(&sources).unwrap();
         assert_eq!(context.agent_files_read, ["README.md"]);
-        assert_eq!(context.agent_sources[0].excerpt, "The release date is 2030-01-02.");
+        assert_eq!(context.agent_sources.len(), 2);
+        assert_eq!(context.agent_sources[0].excerpt, "ВЫПУСК-17");
+        assert_eq!(context.agent_sources[1].excerpt, "Deadline: 2030-01-02");
+        assert_eq!(context.agent_sources[1].line, 3);
+        assert_eq!(context.agent_sources[1].source_ref, context.agent_sources[0].source_ref);
         drop(connection);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3728,7 +3949,7 @@ mod tests {
             connection.execute("INSERT INTO project_folders(project_id,path) VALUES(?1,'/synthetic/first')", [project]).unwrap();
             let json: String = connection.query_row("SELECT context_json FROM attempts WHERE id=?1", [id], |row| row.get(0)).unwrap();
             let context: ContextPreview = serde_json::from_str(&json).unwrap();
-            CheckedRequest { payload: with_agent_tools(chat_payload(&connection, &context, None).unwrap(), true, true).unwrap(), project_scope: Some((project, "/synthetic/first".into())) }
+            CheckedRequest { payload: with_agent_tools(chat_payload(&connection, &context, None).unwrap(), true, true).unwrap(), project_scope: Some((project, "/synthetic/first".into())), materials: vec![] }
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
@@ -4003,7 +4224,7 @@ mod tests {
             let state = context_test_state();
             let assistant = {
                 let mut db = state.db.lock().unwrap();
-                let id = create_attempt_for_source(&mut db, 1, "hello", &[], "same:latest", false, None, "ollama").unwrap();
+                let id = create_attempt_for_source(&mut db, 1, "hello", &[], "same:latest", false, None, "ollama", None).unwrap();
                 finish(&db, id, "completed").unwrap();
                 db.query_row("SELECT assistant_id FROM attempts WHERE id=?1", [id], |row| row.get::<_, i64>(0)).unwrap()
             };
@@ -4468,7 +4689,7 @@ mod tests {
         let mut current = Connection::open_in_memory().unwrap();
         init_db(&current).unwrap();
         restore_history_from(&mut current, &path).unwrap();
-        assert_eq!(current.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 19);
+        assert_eq!(current.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 20);
         assert_eq!(current.query_row("SELECT content FROM messages WHERE id=2", [], |row| row.get::<_, String>(0)).unwrap(), "old answer");
         assert_eq!(current.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
         std::fs::remove_file(path).unwrap();
@@ -4616,7 +4837,7 @@ mod tests {
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).unwrap();
         assert_eq!(saved, ("partial".into(), "interrupted".into(), 3, 1));
-        assert_eq!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 19);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 20);
         drop(db);
         std::fs::remove_file(path).unwrap();
     }
@@ -4659,7 +4880,7 @@ mod tests {
         init_db(&db).unwrap();
         let catalog = ModelCatalog { fetched_at: 1, models: vec![CatalogModel { id: "same:latest".into(), name: "same".into(), input_rubles_per_million: Some(5.0), output_rubles_per_million: None, protocols: vec![], request_rubles: None, audio_rubles_per_minute: None }] };
         save_catalog_if_latest(&db, &AtomicU64::new(1), 1, &catalog).unwrap();
-        let first = create_attempt_for_source(&mut db, 1, "question", &[], "same:latest", false, None, "simpleclaw").unwrap();
+        let first = create_attempt_for_source(&mut db, 1, "question", &[], "same:latest", false, None, "simpleclaw", None).unwrap();
         finish(&db, first, "completed").unwrap();
         let assistant: i64 = db.query_row("SELECT assistant_id FROM attempts WHERE id=?1", [first], |row| row.get(0)).unwrap();
         assert!(create_retry_for_source(&mut db, 1, assistant, "same:latest", "ollama").is_err());
@@ -4875,23 +5096,25 @@ mod tests {
         move_conversation_in_db(&db, 1, Some(project_id)).unwrap();
         db.execute("INSERT INTO project_folders(project_id,path) VALUES(?1,?2)", params![project_id, root.canonicalize().unwrap().to_str().unwrap()]).unwrap();
 
-        let (files_read, sources) = search_project_files(&db, 1, "evidence").unwrap();
+        let attempt = create_attempt_for_conversation(&mut db, 1, "question", &[], "local-mock").unwrap();
+        let scope = (project_id,root.canonicalize().unwrap().to_str().unwrap().to_owned());
+        let search = |db: &Connection| agent_excerpt::Sources::default().search(db,attempt,r#"{"query":"evidence"}"#,Some(&scope),&[]);
+        let (_, files_read, sources) = search(&db).unwrap();
         assert_eq!(files_read, ["README.md"]);
         assert_eq!(sources.len(), 1);
         assert_eq!((sources[0].relative_path.as_str(), sources[0].line, sources[0].excerpt.as_str()), ("README.md", 2, "Relevant evidence here"));
-        let attempt = create_attempt_for_conversation(&mut db, 1, "question", &[], "local-mock").unwrap();
         let shared = Arc::new(Mutex::new(db));
-        save_agent_sources(&shared, attempt, files_read, sources).unwrap();
+        agent_run::save_sources(&shared.lock().unwrap(), attempt, files_read, sources).unwrap();
         let history = history_for(&shared.lock().unwrap(), 1).unwrap();
         assert_eq!(history.contexts[0].context["agent_files_read"][0], "README.md");
         assert_eq!(history.contexts[0].context["agent_sources"][0]["relative_path"], "README.md");
         assert_eq!(history.contexts[0].context["agent_sources"][0]["excerpt"], "Relevant evidence here");
 
         std::fs::write(root.join(".env"), "private").unwrap();
-        assert!(search_project_files(&shared.lock().unwrap(), 1, "evidence").is_err());
+        assert!(search(&shared.lock().unwrap()).is_err());
         std::fs::remove_file(root.join(".env")).unwrap();
         symlink(&outside, root.join("linked.md")).unwrap();
-        assert!(search_project_files(&shared.lock().unwrap(), 1, "evidence").is_err());
+        assert!(search(&shared.lock().unwrap()).is_err());
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_file(outside).unwrap();
     }

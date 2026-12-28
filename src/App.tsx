@@ -1,11 +1,13 @@
+import {AgentSteps, type AgentRun} from "./features/chat/AgentSteps";
 import {useEffect, useLayoutEffect, useRef, useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import {getCurrentWindow} from "@tauri-apps/api/window";
 import {getCurrentWebview} from "@tauri-apps/api/webview";
 import {listen} from "@tauri-apps/api/event";
-import MarkdownMessage from "./MarkdownMessage";
+import MarkdownMessage, {StreamingMarkdown} from "./MarkdownMessage";
 import ArtifactPanel, {type ArtifactVersion} from "./ArtifactPanel";
 import {Button} from "./components/ui/button";
+import {DialogClose, DialogTrigger} from "@radix-ui/react-dialog";
 import {Dialog, DialogContent, DialogTitle} from "./components/ui/dialog";
 import {NativeSelect} from "./components/ui/native-select";
 import {OperationNotice, useOperationErrors, type ErrorArea, AnswerFailure, notify} from "./OperationErrors";
@@ -44,6 +46,8 @@ type ContextPreview = {
     bytes: number;
     request_bytes: number;
     agent_sources?: AgentSource[];
+    agent_materials?: ProjectMaterial[];
+    agent_folder_name?: string | null;
     project_search_enabled?: boolean;
     agent_files_read?: string[];
     agent_skill?: AgentSkill | null;
@@ -61,7 +65,7 @@ type History = {
     artifacts: ArtifactVersion[];
     active_leaf_id: number | null;
     contexts: { assistant_id: number; context: ContextPreview }[];
-    attempts: { assistant_id: number; model_id: string | null; server_response_id: string | null;
+    attempts: { assistant_id: number; agent_run?: AgentRun | null; model_id: string | null; server_response_id: string | null;
         server_request_id: string | null; usage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null;
         error_code: string | null; http_status: number | null }[]
 };
@@ -104,6 +108,7 @@ export default function App() {
     const [folderPreview, setFolderPreview] = useState<PendingAttachment | null>(null);
     const [selectedMaterialIds, setSelectedMaterialIds] = useState<number[]>([]);
     const renamePending = useRef(false);
+    const renameTrigger = useRef<HTMLElement | null>(null);
     const [renameTarget, setRenameTarget] = useState<{kind: "project" | "conversation" | "group"; id: number; title: string} | null>(null);
     const [conversationSearch, setConversationSearch] = useState("");
     const [searchMatches, setSearchMatches] = useState<number[] | null>(null);
@@ -117,9 +122,13 @@ export default function App() {
         attempts: []
     });
     const [prompt, setPrompt] = useState("");
+    const promptLength = Array.from(prompt.trim()).length;
+    const canAppend = (text: string) => Array.from((prompt ? `${prompt}\n${text}` : text).trim()).length <= 2000;
     const currentPrompt = useRef(prompt);
     currentPrompt.current = prompt;
     const projectDrafts = useRef<Record<string, string>>({});
+    const [recoveries, setRecoveries] = useState<{key: string; text: string; uncertain: boolean}[]>([]);
+    const [draftsLoaded, setDraftsLoaded] = useState(false);
     const [transferDraft, setTransferDraft] = useState<{projectId: number | null; text: string} | null>(null);
     const [projectQuery, setProjectQuery] = useState("");
     const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -139,8 +148,8 @@ export default function App() {
     const activeConversation = useRef(conversationId);
     activeConversation.current = conversationId;
     const {errors, report, clear} = useOperationErrors(conversationId);
-    const {busy, draft, setDraft, runGeneration, retry, retryError, streamAnnouncement, stop} = useChatGeneration({
-        conversationId, activeConversation, currentModelSource, history, setPrompt,
+    const {busy, runningHere, runConversation: runningId, draft, runGeneration, retry, retryError, streamAnnouncement, stop} = useChatGeneration({
+        conversationId, activeConversation, currentModelSource, history, setPrompt, recoverPrompt,
         clearContext: () => setContextPreview(null), reload: () => reload(),
         refreshScheduledRuns: () => refreshScheduledRuns(), confirmAction, clear, report
     });
@@ -153,8 +162,16 @@ export default function App() {
     }, [conversationId]);
     useLayoutEffect(() => {
         const element = historyRef.current;
-        if (element && historyAtBottom.current) element.scrollTop = element.scrollHeight;
-    }, [history, draft, busy, conversationId]);
+        if (!element || !element.firstElementChild) return;
+        const follow = () => {
+            if (historyAtBottom.current) element.scrollTop = element.scrollHeight;
+        };
+        follow();
+        const observer = new ResizeObserver(follow);
+        observer.observe(element.firstElementChild);
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, [conversationId]);
     const [backups, setBackups] = useState<string[]>([]);
     const [selectedBackup, setSelectedBackup] = useState("");
     const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
@@ -190,6 +207,7 @@ export default function App() {
     const imageBack = useRef<HTMLButtonElement>(null);
     const tasksBack = useRef<HTMLButtonElement>(null);
     const [scheduledDraft, setScheduledDraft] = useState<PreparedScheduledAgentTask | null>(null);
+    const focusAfterBoardInsert = useRef(false);
     const [agentBoard, setAgentBoard] = useState<AgentBoard>({plan: [], queue: [], steering: []});
     const [planDraft, setPlanDraft] = useState("");
     const [queueDraft, setQueueDraft] = useState("");
@@ -207,6 +225,7 @@ export default function App() {
     const [previewSignature, setPreviewSignature] = useState("");
     const [selectedArtifactId, setSelectedArtifactId] = useState<number | null>(null);
     const [settingsOpen, setSettingsOpen] = useState(false);
+    const [connectionFailure, setConnectionFailure] = useState("");
     const [settingsSection, setSettingsSection] = useState<"connection" | "appearance" | "response" | "data" | null>(null);
     const settingsFirstSection = useRef<HTMLButtonElement>(null);
     const [paletteOpen, setPaletteOpen] = useState(false);
@@ -332,6 +351,8 @@ export default function App() {
     }
 
     function closeSettings() {
+        setConnectionFailure("");
+        setSettingsSection(null);
         setSettingsOpen(false);
     }
 
@@ -445,12 +466,12 @@ export default function App() {
 
     function useBoardInput(kind: "queue" | "steering", item: {id: number; text: string; status: string}) {
         if (item.status !== (kind === "queue" ? "queued" : "pending")) return;
-        if (prompt.length + (prompt ? 1 : 0) + item.text.length > 2000) return;
+        if (!canAppend(item.text)) return;
         const nextPrompt = prompt ? `${prompt}\n${item.text}` : item.text;
         setPrompt(nextPrompt);
         setBoardInputSource({kind, id: item.id, text: nextPrompt.trim()});
         setContextPreview(null);
-        requestAnimationFrame(() => promptField.current?.focus());
+        focusAfterBoardInsert.current = true;
     }
 
     async function refreshOllamaCatalog() {
@@ -506,6 +527,27 @@ export default function App() {
 
     const currentConversation = conversations.find((item) => item.id === conversationId && !item.archived);
     const conversationProjectId = projects.find((item) => item.id === currentConversation?.project_id && !item.archived)?.id ?? null;
+    const draftKey = `${conversationId}:${currentConversation?.project_id ?? 0}`;
+    const recovery = recoveries.find((item) => item.key === draftKey);
+    function saveDraft(key: string, text: string) {
+        if (text) projectDrafts.current[key] = text;
+        else delete projectDrafts.current[key];
+        try { localStorage.setItem("conversationDrafts", JSON.stringify(projectDrafts.current)); }
+        catch { /* The current session still retains its drafts. */ }
+    }
+    function recoverPrompt(text: string, uncertain: boolean) {
+        const here = conversationId === activeConversation.current;
+        const existing = here ? currentPrompt.current : projectDrafts.current[draftKey];
+        if (existing === text) return;
+        if (uncertain || existing) {
+            setRecoveries((items) => [...items, {key: draftKey, text, uncertain}]);
+        } else if (here) setPrompt(text);
+        else saveDraft(draftKey, text);
+    }
+    useEffect(() => {
+        if (draftsLoaded && currentConversation && !movingProject) saveDraft(draftKey, prompt);
+    }, [draftsLoaded, draftKey, currentConversation?.id, prompt, movingProject]);
+
     const activeMaterialProject = useRef(conversationProjectId);
     activeMaterialProject.current = conversationProjectId;
     const eligibleSkills = projectMaterials.filter((material) => material.name.toLowerCase().endsWith(".md") && material.size > 0 && material.size <= 16 * 1024);
@@ -534,8 +576,19 @@ export default function App() {
 
     useEffect(() => {
         refreshConversations().then((items) => {
-            if (!items.some((item) => item.id === activeConversation.current && !item.archived)) {
-                setConversationId(items.find((item) => !item.archived)?.id ?? items[0]?.id ?? 1);
+            const selected = items.find((item) => item.id === activeConversation.current && !item.archived)
+                ?? items.find((item) => !item.archived) ?? items[0];
+            if (selected) {
+                setConversationId(selected.id);
+                try {
+                    const saved: unknown = JSON.parse(localStorage.getItem("conversationDrafts") ?? "{}");
+                    if (saved && typeof saved === "object") {
+                        projectDrafts.current = Object.fromEntries(Object.entries(saved).filter(([key, value]) =>
+                            /^\d+:\d+$/.test(key) && typeof value === "string"));
+                    }
+                } catch { /* A fresh profile starts with an empty draft. */ }
+                setPrompt((current) => current || projectDrafts.current[`${selected.id}:${selected.project_id ?? 0}`] || "");
+                setDraftsLoaded(true);
             }
         }).catch((reason) => report("navigation", reason));
         refreshProjects().catch((reason) => report("projects", reason));
@@ -557,8 +610,14 @@ export default function App() {
     }, [conversationId]);
 
     async function switchConversation(id: number, discardConfirmed = false) {
-        if (busy || movingProjectRef.current || dropBusy.current) return false;
-        if (id === conversationId) { if (navigation.modal) navigation.setOpen(false); return true; }
+        if (movingProjectRef.current || dropBusy.current) return false;
+        if (id === conversationId) {
+            if (navigation.modal && navigation.open) {
+                focusPromptOnSheetClose.current = true;
+                navigation.setOpen(false);
+            }
+            return true;
+        }
         if (!discardConfirmed && (pendingAttachments.length || capturedSnapshot || planDraft.trim() || queueDraft.trim() || steeringDraft.trim()) && !await confirmAction("Перейти в другую беседу? Несохранённые записи плана и выбранные файлы будут убраны.")) return false;
         const request = ++navigationRequest.current;
         try {
@@ -590,9 +649,16 @@ export default function App() {
             conversationGeneration.current++;
             activeConversation.current = id;
             setConversationId(id);
-            setDraft("");
             return true;
         } catch (reason) { report("switchConversation", reason); return false; }
+    }
+
+    async function openConversation(id: number) {
+        if (!await switchConversation(id)) return;
+        setView("chat");
+        setSelectedArtifactId(null);
+        setMaterialsOpen(false);
+        requestAnimationFrame(() => promptField.current?.focus({preventScroll: true}));
     }
 
     async function createConversation(draftForConfirmation = prompt, confirmed = false) {
@@ -844,6 +910,8 @@ export default function App() {
         try {
             await invoke("restore_backup", {name: selectedBackup});
             projectDrafts.current = {};
+            setRecoveries([]);
+            try { localStorage.removeItem("conversationDrafts"); } catch { /* Session storage is already cleared. */ }
             setPrompt("");
             setTransferDraft(null);
             conversationGeneration.current++;
@@ -899,7 +967,7 @@ export default function App() {
     }
 
     async function submitPrompt() {
-        if (busy || movingProjectRef.current || dropBusy.current || !prompt.trim() || !modelId) return;
+        if (busy || movingProjectRef.current || dropBusy.current || !promptLength || promptLength > 2000 || !modelId) return;
         if (!contextPreview?.confirmation_id || previewSignature !== contextSignature()) {
             await checkContext();
             return;
@@ -924,13 +992,21 @@ export default function App() {
         return () => observer.disconnect();
     }, [prompt]);
 
+    function agentScope(preview: ContextPreview) {
+        if (!preview.project_search_enabled) return "Доступен только калькулятор.";
+        const project = projects.find((item) => item.id === conversationProjectId)?.title ?? "выбранный проект";
+        const materials = preview.agent_materials?.map((item) => `${item.name} (версия ${item.version})`) ?? [];
+        const area = [preview.agent_folder_name && `папка «${preview.agent_folder_name}»`, ...materials].filter(Boolean).join(", ");
+        return `Доступны калькулятор, поиск и чтение в проекте «${project}»${area ? ` · ${area}` : ""}. Найденные фрагменты могут быть отправлены SimpleClaw.`;
+    }
+
     async function send() {
         const value = prompt.trim();
         const signature = contextSignature();
         const request = contextRequest.current;
         if (!value || busy || movingProjectRef.current || !contextPreview?.confirmation_id || previewSignature !== signature) return;
-        const tools = contextPreview.project_search_enabled ? "калькулятор и поиск по выбранной папке проекта" : "только калькулятор";
-        if (agentMode && !await confirmAction(`Агентный режим отправит до двух платных запросов модели. Сейчас проверен только gpt-oss-20b. Доступны: ${tools}; команды недоступны.`)) return;
+        const scope = agentScope(contextPreview);
+        if (agentMode && !await confirmAction(`${contextPreview.model_id} · до трёх платных обращений к SimpleClaw и двух действий. ${scope}`)) return;
         if (scheduledDraft && value === scheduledDraft.prompt && (!agentMode || modelId !== "gpt-oss-20b")) {
             report("send", "Для результата задачи по расписанию выберите агентный режим и модель gpt-oss-20b.");
             return;
@@ -938,7 +1014,7 @@ export default function App() {
         if (movingProjectRef.current || request !== contextRequest.current || currentModelSource.current !== modelSource || currentModel.current !== modelId || signature !== liveContextSignature.current) return;
         const ids = pendingAttachments.map((attachment) => attachment.id);
         const inputSource = boardInputSource?.text === value ? boardInputSource : null;
-        if (await runGeneration(generationCommand(modelSource, modelId, false)!, {confirmationId: contextPreview.confirmation_id, prompt: value, attachmentIds: ids, projectMaterialIds: selectedMaterialIds, modelId, agentMode, scheduledRunId: scheduledDraft?.prompt === value ? scheduledDraft.run_id : null}, value)) {
+        if (await runGeneration(generationCommand(modelSource, modelId, false)!, {confirmationId: contextPreview.confirmation_id, prompt: value, attachmentIds: ids, projectMaterialIds: selectedMaterialIds, modelId, agentMode, scheduledRunId: scheduledDraft?.prompt === value ? scheduledDraft.run_id : null}, prompt)) {
             setScheduledDraft(null);
             clear("send");
             if (inputSource) {
@@ -1092,7 +1168,7 @@ export default function App() {
     });
 
     async function checkContext() {
-        if (dropBusy.current || contextCheckingRef.current || busy || movingProjectRef.current || !modelId) return;
+        if (!promptLength || promptLength > 2000 || dropBusy.current || contextCheckingRef.current || busy || movingProjectRef.current || !modelId) return;
         contextCheckingRef.current = true;
         setContextChecking(true);
         const request = ++contextRequest.current;
@@ -1122,6 +1198,15 @@ export default function App() {
         if (prompt.trim() && !busy) void checkContext();
         else promptField.current?.focus();
     }, [prompt]);
+
+    async function copyAnswer(content: string) {
+        try {
+            await navigator.clipboard.writeText(content);
+            notify("Ответ скопирован", "copy-answer", 2000);
+        } catch {
+            notify("Не удалось скопировать ответ. Выделите текст и скопируйте вручную.", "copy-answer", 6000);
+        }
+    }
 
     async function openArtifact(messageId: number, kind: "code" | "html" | "svg", title: string, content: string, trigger: HTMLButtonElement) {
         artifactTrigger.current = trigger;
@@ -1181,7 +1266,7 @@ export default function App() {
         {id: "search", label: "Найти беседу"},
         {id: "settings", label: "Настройки", shortcut: "⌘, / Ctrl+,"},
         {id: "navigation", label: "Показать или скрыть навигацию", shortcut: "⌘B / Ctrl+B"},
-        ...(!busy && !dropLoading && !contextChecking && modelId && prompt.trim() ? [{id: "context", label: "Проверить контекст"}] : []),
+        ...(!busy && !dropLoading && !contextChecking && modelId && promptLength && promptLength <= 2000 ? [{id: "context", label: "Проверить контекст"}] : []),
         ...(!busy && !dropLoading ? [{id: "attach", label: "Прикрепить текстовый файл"}, {id: "attach-image", label: "Прикрепить изображение"}] : []),
         ...(history.artifacts.length ? [{id: "artifact", label: "Открыть последний результат"}] : []),
     ].filter((command) => command.label.toLocaleLowerCase().includes(paletteQuery.trim().toLocaleLowerCase())).slice(0, paletteQuery.trim() ? undefined : 3);
@@ -1211,7 +1296,9 @@ export default function App() {
         activeIds.add(id);
         id = message.parent_id;
     }
-    const visible = history.messages.filter((message) => activeIds.has(message.id) && (!busy || message.status !== "streaming"));
+    const modelHint = isMac ? "Выберите SimpleClaw или локальную модель Ollama без ключа." : "Выберите модель для проверки состава запроса.";
+    const showingDraft = runningHere || !!draft;
+    const visible = history.messages.filter((message) => activeIds.has(message.id) && (!showingDraft || message.status !== "streaming"));
     const image = useImageGeneration({catalog, setCatalog, confirmAction, clear, report});
     const selectedArtifact = history.artifacts.find((artifact) => artifact.id === selectedArtifactId);
     const artifactSide = navigation.viewport >= 48 + (navigation.open && !navigation.modal ? navigation.width : 0) + 560 + 360;
@@ -1229,9 +1316,9 @@ export default function App() {
     }
     function operationErrors(area: ErrorArea, operations?: string[]) {
         return errors.filter((error) => error.area === area && (!operations || operations.some((operation) => error.id.endsWith(`:${operation}`)))).map((error) => <OperationNotice key={error.id} error={error}>
-            {area === "connection" && <Button type="button" onClick={openConnectionSettings}>Настройки подключения</Button>}
+            {area === "connection" && !settingsOpen && <Button type="button" onClick={openConnectionSettings}>Настройки подключения</Button>}
             {area === "catalog" && error.id.endsWith(":catalog") && <>
-                <p>{catalog ? `Каталог устарел. Сохранённый список от ${new Date(catalog.fetched_at * 1000).toLocaleString()} доступен.` : "Не удалось загрузить модели SimpleClaw. Обновите каталог."}</p>
+                {catalog && <p>Доступен сохранённый список от {new Date(catalog.fetched_at * 1000).toLocaleString()}. Цены могли измениться.</p>}
                 <Button type="button" onClick={() => void refreshModelCatalog()}>Обновить каталог</Button>
             </>}
             {error.id.endsWith(":categories") && <Button type="button" onClick={() => void invoke<ModelCategory[]>("list_model_categories").then((items) => {
@@ -1241,12 +1328,13 @@ export default function App() {
             {error.id.endsWith(":history") && <Button type="button" onClick={() => void reload().catch((reason) => report("history", reason))}>Загрузить историю заново</Button>}
         </OperationNotice>);
     }
-    const sidebar = <ProjectSidebar conversations={conversations} projects={projects} groups={projectGroups} selectedId={conversationId}
+    const runningTitle = conversations.find((item) => item.id === runningId)?.title ?? "другой беседе";
+    const sidebar = <ProjectSidebar runningId={runningId} conversations={conversations} projects={projects} groups={projectGroups} selectedId={conversationId}
         projectFilter={projectFilter} busy={busy} query={conversationSearch} matches={searchMatches} recentIds={recentIds}
         searchRef={chatSearchField} onQuickOpen={(trigger) => { paletteTrigger.current = trigger; setPaletteQuery(""); setPaletteOpen(true); }} onQuery={setConversationSearch} onFilter={(id) => { setProjectFilter(id); setSearchMatches(null); }}
-        onSelect={(id) => void switchConversation(id).then((switched) => { if (switched) setTasksView(false); })} onNew={() => void createConversation()} onNewProject={() => void createProject()}
-        onNewGroup={() => setRenameTarget({kind: "group", id: 0, title: ""})} onDeleteGroup={(group) => void deleteProjectGroup(group)} onMoveProject={(id, groupId) => void moveProjectToGroup(id, groupId)}
-        onRename={setRenameTarget} onArchive={(item) => void archiveConversation(item)} onPin={(item) => void togglePin(item)}
+        onSelect={openConversation} onNew={() => void createConversation()} onNewProject={() => void createProject()}
+        onNewGroup={(trigger) => { renameTrigger.current = trigger; setRenameTarget({kind: "group", id: 0, title: ""}); }} onDeleteGroup={(group) => void deleteProjectGroup(group)} onMoveProject={(id, groupId) => void moveProjectToGroup(id, groupId)}
+        onRename={(target, trigger) => { renameTrigger.current = trigger; setRenameTarget(target); }} onArchive={(item) => void archiveConversation(item)} onPin={(item) => void togglePin(item)}
         onArchiveProject={(item) => void archiveProject(item)} onMove={(id, projectId) => void moveConversation(projectId, id)}>
         {operationErrors("navigation")}
     </ProjectSidebar>;
@@ -1258,11 +1346,15 @@ export default function App() {
                         onClick={(event) => { if (view !== "chat") setTasksView(false); else navigation.setOpen(!navigation.open, event.currentTarget); }}><ShellIcon name="chat"/></button>
                 <button type="button" className={`dock-button${tasksView ? " dock-current" : ""}`} aria-label={scheduledTasks.some((task) => task.status === "awaiting_confirmation") ? "Задачи: ожидают подтверждения" : "Задачи"} aria-current={tasksView ? "page" : undefined} title="Задачи" onClick={() => { setTasksView(true); requestAnimationFrame(() => tasksBack.current?.focus()); }}><ShellIcon name="clock"/>{scheduledTasks.some((task) => task.status === "awaiting_confirmation") && <span className="task-indicator" aria-hidden="true"/>}</button>
                 <button type="button" className={`dock-button${imageView ? " dock-current" : ""}`} aria-label="Генерация изображений" aria-current={imageView ? "page" : undefined} title="Генерация изображений" onClick={() => { setView("image"); requestAnimationFrame(() => imageBack.current?.focus()); }}><ShellIcon name="image"/></button>
+                <button type="button" className="dock-button dock-theme" title="Сменить тему" aria-label="Сменить тему"
+                        onClick={() => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark")}>
+                    <ShellIcon name="sun"/><ShellIcon name="moon"/>
+                </button>
                 <button ref={settingsButton} type="button" className="dock-button dock-settings" aria-label="Настройки" title="Настройки · ⌘, / Ctrl+,"
                         onClick={() => setSettingsOpen(true)}><ShellIcon name="settings"/></button>
             </nav>
             {!navigation.modal && navigation.open && <aside className="project-sidebar" aria-label="Навигация">
-                <div className="navigation-heading"><strong>Беседы</strong><button type="button" className="navigation-menu" aria-label="Скрыть навигацию" onClick={() => navigation.setOpen(false)}><ShellIcon name="panel"/></button></div>
+                <div className="navigation-heading"><strong className="app-brand">AIDC</strong></div>
                 {sidebar}
                 <div className="navigation-resizer" role="separator" aria-label="Ширина навигации" aria-orientation="vertical" tabIndex={0}
                      aria-valuemin={220} aria-valuemax={320} aria-valuenow={navigation.width}
@@ -1284,7 +1376,7 @@ export default function App() {
                                    else navigation.restoreFocus();
                                    focusPromptOnSheetClose.current = false;
                                }}>
-                    <div className="navigation-heading"><DialogTitle>Беседы</DialogTitle><button type="button" className="navigation-menu" aria-label="Закрыть навигацию" onClick={() => navigation.setOpen(false)}><ShellIcon name="close"/></button></div>
+                    <div className="navigation-heading"><DialogTitle className="app-brand">AIDC · Беседы</DialogTitle><button type="button" className="navigation-menu" aria-label="Закрыть навигацию" onClick={() => navigation.setOpen(false)}><ShellIcon name="close"/></button></div>
                     {navigation.modal && sidebar}
                     <button type="button" className="secondary-button" onClick={() => { navigation.setOpen(false); setTasksView(true); }}>Задачи{scheduledTasks.some((task) => task.status === "awaiting_confirmation") ? " · ожидают подтверждения" : ""}</button>
                     <button type="button" className="secondary-button" onClick={() => { navigation.setOpen(false); setView("image"); }}>Генерация изображений</button>
@@ -1292,7 +1384,7 @@ export default function App() {
                 </DialogContent>
             </Dialog>
             <Dialog open={renameTarget !== null} onOpenChange={(open) => { if (!open) setRenameTarget(null); }}>
-                <DialogContent className="navigation-actions" aria-describedby={undefined} onCloseAutoFocus={(event) => { event.preventDefault(); (chatSearchField.current ?? navigation.trigger.current)?.focus(); }}>
+                <DialogContent className="navigation-actions" aria-describedby={undefined} onCloseAutoFocus={(event) => { event.preventDefault(); (renameTrigger.current?.isConnected ? renameTrigger.current : chatSearchField.current ?? navigation.trigger.current)?.focus(); }}>
                     <DialogTitle>{renameTarget?.kind === "group" && renameTarget.id === 0 ? "Создать группу" : `Переименовать ${renameTarget?.kind === "project" ? "проект" : renameTarget?.kind === "group" ? "группу" : "беседу"}`}</DialogTitle>
                     {renameTarget && <form className="rename-form" onSubmit={(event) => { event.preventDefault(); void saveRename(); }}>
                         <label htmlFor="rename-title">Название</label><input id="rename-title" maxLength={80} value={renameTarget.title} onChange={(event) => setRenameTarget({...renameTarget, title: event.target.value})}/>
@@ -1303,9 +1395,13 @@ export default function App() {
             <section ref={chatPanel} className={`chat-panel${draggingFiles ? " file-dragging" : ""}`} aria-label={selectedConversation?.title ?? "Беседа"}>
                 {draggingFiles && <div className="file-drop-hint" role="status">Добавить файлы в сообщение</div>}
                 <header className="chat-header">
-                    <button ref={navigation.trigger} type="button" className="navigation-menu navigation-toggle" aria-label={scheduledTasks.some((task) => task.status === "awaiting_confirmation") ? "Открыть навигацию: задачи ожидают подтверждения" : "Открыть навигацию"} aria-expanded={navigation.open} title="Навигация · ⌘B / Ctrl+B"
+                    <button ref={navigation.trigger} type="button" className="navigation-menu navigation-toggle" aria-label={navigation.open ? "Скрыть навигацию" : scheduledTasks.some((task) => task.status === "awaiting_confirmation") ? "Открыть навигацию: задачи ожидают подтверждения" : "Открыть навигацию"} aria-expanded={navigation.open} title="Навигация · ⌘B / Ctrl+B"
                             onClick={(event) => navigation.setOpen(!navigation.open, event.currentTarget)}><ShellIcon name="panel"/>{scheduledTasks.some((task) => task.status === "awaiting_confirmation") && <span className="compact-task-indicator" aria-hidden="true"/>}</button>
                     <h1>{selectedConversation?.title ?? "Беседа"}</h1>
+                    {runningId !== null && !runningHere && <button type="button" className="secondary-button running-chat"
+                            title={runningTitle} onClick={() => void openConversation(runningId)}>
+                        <span role="status">Идёт ответ в «{runningTitle}»</span> Перейти
+                    </button>}
                     {conversationProjectId !== null && <button ref={materialsTrigger} type="button" className="secondary-button" aria-expanded={materialsOpen}
                             onClick={() => materialsOpen ? closeMaterials() : void openMaterials()}>Материалы</button>}
                     <button ref={compactSettingsButton} type="button" className="secondary-button compact-settings"
@@ -1365,7 +1461,7 @@ export default function App() {
                     {visible.length === 0 && !busy && (
                         <div className="empty-state">
                             <h2>Начните разговор</h2>
-                            <p>Выберите модель и напишите сообщение. История хранится на этом компьютере.</p>
+                            <p>{modelId ? "Напишите сообщение." : modelHint} История хранится на этом компьютере.</p>
                         </div>
                     )}
                     {visible.map((message) => {
@@ -1394,11 +1490,12 @@ export default function App() {
                             {message.role === "assistant" && (message.status === "interrupted" || message.status === "failed" || message.status === "stopped") && <AnswerFailure key={`${message.id}:${message.status}`} assistantId={message.id} status={message.status}
                                     code={attempt?.error_code ?? null} httpStatus={attempt?.http_status ?? null} requestId={attempt?.server_request_id ?? null}
                                     source={source}
-                                    ollamaStatus={ollamaStatus} onConnection={openConnectionSettings} onOllama={() => void refreshOllamaCatalog()}/>}
+                                    ollamaStatus={ollamaStatus} onConnection={() => { setConnectionFailure(`Ответ #${message.id}. Ключ не принят сервером.`); openConnectionSettings(); }} onOllama={() => void refreshOllamaCatalog()}/>}
                             {retryError?.assistantId === message.id && retryError.error.conversation === conversationId && <OperationNotice error={retryError.error}>
-                                {retryError.error.area === "connection" && <Button type="button" onClick={openConnectionSettings}>Настройки подключения</Button>}
+                                {retryError.error.area === "connection" && <Button type="button" onClick={() => { setConnectionFailure(retryError.error.message); openConnectionSettings(); }}>Настройки подключения</Button>}
                             </OperationNotice>}
-                            {message.role === "assistant" && (() => {
+                            {attempt?.agent_run && <AgentSteps run={attempt.agent_run}/>}
+                            {message.role === "assistant" && !attempt?.agent_run && (() => {
                                 const sources = context?.agent_sources ?? [];
                                 const filesRead = context?.agent_files_read ?? [];
                                 return filesRead.length > 0 && <details className="agent-sources">
@@ -1415,8 +1512,8 @@ export default function App() {
                             {message.role === "assistant" && (
                                 <div className="branch-actions">
                                     {history.artifacts.filter((artifact) => artifact.message_id === message.id).map((artifact) =>
-                                        <button type="button" className="secondary-button" key={artifact.id}
-                                                onClick={(event) => { artifactTrigger.current = event.currentTarget; setSelectedArtifactId(artifact.id); }}>Artifact #{artifact.id} · {artifact.title}</button>)}
+                                        <button type="button" className="secondary-button artifact-link" key={artifact.id}
+                                                onClick={(event) => { artifactTrigger.current = event.currentTarget; setSelectedArtifactId(artifact.id); }}><ShellIcon name="file"/>Artifact #{artifact.id} · {artifact.title}</button>)}
                                     <details className="answer-details">
                                         <summary>Детали ответа</summary>
                                         <p>Источник: {source === "ollama" ? "Локально · Ollama" : source === "mock" ? "Тест · без сети" : source === "cloud" ? "SimpleClaw · платный API" : "Источник неизвестен"}</p>
@@ -1452,6 +1549,8 @@ export default function App() {
                                             Ответ {index + 1}{candidate.id === message.id ? " · выбран" : ""}
                                         </button>
                                     ))}
+                                    {message.content && <button type="button" className="secondary-button"
+                                            onClick={() => void copyAnswer(message.content)}>Копировать ответ</button>}
                                     <button type="button" className="secondary-button" disabled={busy}
                                             onClick={() => {
                                                 if (source !== "mock" && source !== "unknown") { void retry(message.id); return; }
@@ -1469,52 +1568,14 @@ export default function App() {
                             )}
                         </article>
                     ); })}
-                <details className="agent-board-panel">
-                    <summary>План и очередь этой беседы</summary>
-                    {operationErrors("agent", ["agentBoard", "addPlanStep", "completePlanStep", "addBoardInput"])}
-                    <p>Локальные записи сохраняются в этой беседе. Использование очереди или уточнения только вставляет текст в черновик; запрос отправится лишь после проверки контекста и нажатия «Отправить».</p>
-                    <p>Текст добавляется к текущему черновику. Если превышен предел 2000 символов, сократите черновик.</p>
-                    <section>
-                        <h2>План</h2>
-                        <div className="agent-board-entry">
-                            <input value={planDraft} maxLength={200} placeholder="Следующий шаг плана" onChange={(event) => setPlanDraft(event.target.value)}/>
-                            <button type="button" className="secondary-button" disabled={!planDraft.trim()} onClick={() => void addPlanStep()}>Сохранить шаг</button>
-                        </div>
-                        {agentBoard.plan.map((step) => <div className="agent-board-item" key={step.id}>
-                            <span>{step.ordinal + 1}. {step.action} · {step.status === "completed" ? "выполнено" : "ожидает"}</span>
-                            {step.status === "pending" && <button type="button" className="secondary-button" onClick={() => void completePlanStep(step.id)}>Отметить выполненным</button>}
-                        </div>)}
-                        {!agentBoard.plan.length && <p>Шаги ещё не добавлены.</p>}
-                    </section>
-                    <section>
-                        <h2>Очередь</h2>
-                        <div className="agent-board-entry">
-                            <input value={queueDraft} maxLength={2000} placeholder="Следующая просьба" onChange={(event) => setQueueDraft(event.target.value)}/>
-                            <button type="button" className="secondary-button" disabled={!queueDraft.trim()} onClick={() => void addBoardInput("queue")}>Добавить</button>
-                        </div>
-                        {agentBoard.queue.map((item) => <div className="agent-board-item" key={item.id}>
-                            <span>{item.text} · {item.status === "submitted" ? "отправлено" : "ожидает"}</span>
-                            {item.status === "queued" && <button type="button" className="secondary-button" disabled={prompt.length + (prompt ? 1 : 0) + item.text.length > 2000} onClick={() => useBoardInput("queue", item)}>Вставить в черновик</button>}
-                        </div>)}
-                        {!agentBoard.queue.length && <p>Очередь пуста.</p>}
-                    </section>
-                    <section>
-                        <h2>Уточнения</h2>
-                        <div className="agent-board-entry">
-                            <input value={steeringDraft} maxLength={1000} placeholder="Уточнить направление" onChange={(event) => setSteeringDraft(event.target.value)}/>
-                            <button type="button" className="secondary-button" disabled={!steeringDraft.trim()} onClick={() => void addBoardInput("steering")}>Сохранить уточнение</button>
-                        </div>
-                        {agentBoard.steering.map((item) => <div className="agent-board-item" key={item.id}>
-                            <span>{item.text} · {item.status === "submitted" ? "отправлено" : "ожидает"}</span>
-                            {item.status === "pending" && <button type="button" className="secondary-button" disabled={prompt.length + (prompt ? 1 : 0) + item.text.length > 2000} onClick={() => useBoardInput("steering", item)}>Вставить в черновик</button>}
-                        </div>)}
-                        {!agentBoard.steering.length && <p>Уточнений нет.</p>}
-                    </section>
-                </details>
-                    {!busy && draft && <article className="message message-assistant"><strong>Полученный текст</strong><p>{draft}</p>
-                        <small>Загрузка сохранённого ответа не завершена. Проверьте историю; расход без usage неизвестен.</small></article>}
-                    {busy && <article className="message message-assistant"><strong>Ответ</strong>
-                        <p>{draft || "Ожидание ответа…"}</p><small>Модель: {modelId} · Ответ продолжается</small></article>}
+                    {showingDraft && <article className="message message-assistant"><strong>Ответ</strong>
+                        {draft ? <RenderBoundary sourceText={draft}><StreamingMarkdown content={draft}/></RenderBoundary> : <p>Ожидание ответа…</p>}
+                        {runningHere ? <small>Модель: {modelId} · Ответ продолжается</small> : <>
+                            <small>Загрузка сохранённого ответа не завершена. Проверьте историю. Расход без usage неизвестен.</small>
+                            <details><summary>Полученный текст</summary><p>{draft}</p></details>
+                        </>}
+                        <AgentSteps live={runningHere} run={history.attempts.find((attempt) => history.messages.some((m) => m.id === attempt.assistant_id && m.status === "streaming"))?.agent_run}/>
+                    </article>}
                     </div>
                 {showNewMessages && <button type="button" className="history-latest secondary-button" onClick={() => {
                     historyAtBottom.current = true;
@@ -1523,25 +1584,91 @@ export default function App() {
                 }}>К новым сообщениям</button>}
                 </div>
                 <span className="sr-only" role="status">{streamAnnouncement}</span>
-                <MessageComposer prompt={prompt} promptField={promptField} busy={busy} dropLoading={dropLoading}
+                <MessageComposer prompt={prompt} promptLength={promptLength} promptField={promptField} busy={runningHere} dropLoading={dropLoading}
                     conversationProjectId={conversationProjectId} materialsAvailable={materialListProject.current === conversationProjectId}
                     projectMaterials={projectMaterials} pendingAttachments={pendingAttachments} selectedMaterialIds={selectedMaterialIds}
                     onPromptChange={(value) => { setPrompt(value); setBoardInputSource((source) => source && source.text !== value ? null : source); setContextPreview(null); }}
                     onMentionPromptChange={(value) => { setPrompt(value); setContextPreview(null); }}
                     onSelectMaterial={(id) => setSelectedMaterialIds((ids) => ids.includes(id) ? ids : [...ids, id])}
                     onSlashCommand={runSlashCommand} pickAttachment={pickAttachment} pickImageAttachment={pickImageAttachment}
-                    openVoice={() => setVoiceOpen(true)} openSettings={() => setComposerSettingsOpen(true)}
+                    openVoice={() => {
+                        setVoiceOpen(true);
+                        requestAnimationFrame(() => promptField.current?.form?.querySelector<HTMLButtonElement>(".voice-controls button:not(:disabled)")?.focus());
+                    }} openSettings={() => setComposerSettingsOpen(true)}
                     choosingWindow={choosingWindow} hasSnapshot={!!capturedSnapshot} isMac={isMac} captureWindowSnapshot={captureWindowSnapshot}
                     submitPrompt={submitPrompt} stop={stop} contextChecking={contextChecking}
                     contextReady={!!contextPreview?.confirmation_id && previewSignature === contextSignature()}
-                    actionDisabled={movingProject || contextChecking || dropLoading || !modelId || !prompt.trim() || (!!contextPreview?.confirmation_id && previewSignature === contextSignature() && ((modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved) || (hasImage && !imageModelSupported)))}
+                    actionDisabled={busy || movingProject || contextChecking || dropLoading || !modelId || !promptLength || promptLength > 2000 || (!!contextPreview?.confirmation_id && previewSignature === contextSignature() && ((modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved) || (hasImage && !imageModelSupported)))}
                     beforeInput={<>
+                    {recovery && <div role="status">
+                        {recovery.uncertain ? "Не удалось проверить отправку. Сначала сверьтесь с историей." : "Предыдущий запрос не отправлен."}
+                        {prompt && " Текст добавится после черновика."}
+                        <Button type="button" onClick={() => {
+                            setPrompt((current) => current ? `${current}\n${recovery.text}` : recovery.text);
+                            setContextPreview(null);
+                            setBoardInputSource(null);
+                            setRecoveries((items) => items.filter((item) => item !== recovery));
+                            promptField.current?.focus();
+                        }}>Восстановить запрос</Button>
+                        <Button type="button" onClick={() => setRecoveries((items) => items.filter((item) => item !== recovery))}>Убрать</Button>
+                    </div>}
                     {operationErrors("attachment")}
                     {dropResults.length > 0 && <div className="file-drop-results" aria-live="polite">{dropResults.map((item, index) => <div key={index}>{item.name}: {item.status}</div>)}</div>}
                     <div className="composer-project">
                         <button type="button" className="secondary-button" disabled={busy || movingProject || !selectedConversation} aria-expanded={projectPickerOpen} onClick={() => { setProjectPickerOpen(!projectPickerOpen); setProjectQuery(""); }}>Проект: {projects.find((project) => project.id === conversationProjectId)?.title ?? "Без проекта"}</button>
+                        <Dialog>
+                            <DialogTrigger className="secondary-button">План и очередь · {agentBoard.plan.length + agentBoard.queue.length + agentBoard.steering.length}</DialogTrigger>
+                            <DialogContent className="agent-board-panel p-4" aria-describedby={undefined} onCloseAutoFocus={(event) => {
+                                if (!focusAfterBoardInsert.current) return;
+                                event.preventDefault();
+                                focusAfterBoardInsert.current = false;
+                                promptField.current?.focus();
+                            }}>
+                                <DialogTitle>План и очередь этой беседы</DialogTitle>
+                                {operationErrors("agent", ["agentBoard", "addPlanStep", "completePlanStep", "addBoardInput"])}
+                                <p>Локальные записи сохраняются в этой беседе. Использование очереди или уточнения только вставляет текст в черновик; запрос отправится лишь после проверки контекста и нажатия «Отправить».</p>
+                                <p>Текст добавляется к текущему черновику. Если превышен предел 2000 символов, сократите черновик.</p>
+                                <section>
+                                    <h2>План</h2>
+                                    <div className="agent-board-entry">
+                                        <input value={planDraft} maxLength={200} placeholder="Следующий шаг плана" onChange={(event) => setPlanDraft(event.target.value)}/>
+                                        <button type="button" className="secondary-button" disabled={!planDraft.trim()} onClick={() => void addPlanStep()}>Сохранить шаг</button>
+                                    </div>
+                                    {agentBoard.plan.map((step) => <div className="agent-board-item" key={step.id}>
+                                        <span>{step.ordinal + 1}. {step.action} · {step.status === "completed" ? "выполнено" : "ожидает"}</span>
+                                        {step.status === "pending" && <button type="button" className="secondary-button" onClick={() => void completePlanStep(step.id)}>Отметить выполненным</button>}
+                                    </div>)}
+                                    {!agentBoard.plan.length && <p>Шаги ещё не добавлены.</p>}
+                                </section>
+                                <section>
+                                    <h2>Очередь</h2>
+                                    <div className="agent-board-entry">
+                                        <input value={queueDraft} maxLength={2000} placeholder="Следующая просьба" onChange={(event) => setQueueDraft(event.target.value)}/>
+                                        <button type="button" className="secondary-button" disabled={!queueDraft.trim()} onClick={() => void addBoardInput("queue")}>Добавить</button>
+                                    </div>
+                                    {agentBoard.queue.map((item) => <div className="agent-board-item" key={item.id}>
+                                        <span>{item.text} · {item.status === "submitted" ? "отправлено" : "ожидает"}</span>
+                                        {item.status === "queued" && <DialogClose className="secondary-button" disabled={!canAppend(item.text)} onClick={() => useBoardInput("queue", item)}>Вставить в черновик</DialogClose>}
+                                    </div>)}
+                                    {!agentBoard.queue.length && <p>Очередь пуста.</p>}
+                                </section>
+                                <section>
+                                    <h2>Уточнения</h2>
+                                    <div className="agent-board-entry">
+                                        <input value={steeringDraft} maxLength={1000} placeholder="Уточнить направление" onChange={(event) => setSteeringDraft(event.target.value)}/>
+                                        <button type="button" className="secondary-button" disabled={!steeringDraft.trim()} onClick={() => void addBoardInput("steering")}>Сохранить уточнение</button>
+                                    </div>
+                                    {agentBoard.steering.map((item) => <div className="agent-board-item" key={item.id}>
+                                        <span>{item.text} · {item.status === "submitted" ? "отправлено" : "ожидает"}</span>
+                                        {item.status === "pending" && <DialogClose className="secondary-button" disabled={!canAppend(item.text)} onClick={() => useBoardInput("steering", item)}>Вставить в черновик</DialogClose>}
+                                    </div>)}
+                                    {!agentBoard.steering.length && <p>Уточнений нет.</p>}
+                                </section>
+                                <DialogClose className="secondary-button">Закрыть</DialogClose>
+                            </DialogContent>
+                        </Dialog>
                         {projectPickerOpen && <div className="project-picker">
-                            <label>Поиск проекта<input value={projectQuery} onChange={(event) => setProjectQuery(event.target.value)} autoFocus/></label>
+                            <label>Поиск проекта<input onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }} value={projectQuery} onChange={(event) => setProjectQuery(event.target.value)} autoFocus/></label>
                             {[{id: null, title: "Без проекта"}, ...projects.filter((item) => !item.archived)].filter((item) => item.title.toLocaleLowerCase().includes(projectQuery.trim().toLocaleLowerCase())).map((item) => <button type="button" className="secondary-button" key={item.id ?? 0} disabled={movingProject} aria-current={item.id === conversationProjectId ? "true" : undefined} onClick={() => item.id === conversationProjectId ? setProjectPickerOpen(false) : void moveConversation(item.id)}>{item.title}{item.id === conversationProjectId ? " ✓" : ""}</button>)}
                         </div>}
                         {transferDraft && !prompt && <button type="button" className="secondary-button" onClick={() => { setPrompt(transferDraft.text); delete projectDrafts.current[`${conversationId}:${transferDraft.projectId ?? 0}`]; setTransferDraft(null); promptField.current?.focus(); }}>Перенести черновик из прежнего проекта</button>}
@@ -1590,7 +1717,7 @@ export default function App() {
                         {transcriptionAvailable && <div className="transcription-result">
                             <label htmlFor="transcription-text">Распознанный текст — проверьте и исправьте</label>
                             <textarea id="transcription-text" value={transcriptionText} maxLength={2000} onChange={(event) => setTranscriptionText(event.target.value)}/>
-                            <button type="button" className="secondary-button" disabled={!transcriptionText.trim() || prompt.length + transcriptionText.trim().length + (prompt ? 1 : 0) > 2000} onClick={() => {
+                            <button type="button" className="secondary-button" disabled={!transcriptionText.trim() || !canAppend(transcriptionText.trim())} onClick={() => {
                                 setPrompt((current) => current ? `${current}\n${transcriptionText.trim()}` : transcriptionText.trim());
                                 setContextPreview(null);
                                 setTranscriptionText("");
@@ -1625,7 +1752,7 @@ export default function App() {
                         ))}
                     </div>
                     {composerSettingsOpen && <section className="composer-extra" aria-label="Дополнительные настройки">
-                    <button type="button" className="secondary-button" onClick={() => setComposerSettingsOpen(false)}>Скрыть дополнительные настройки</button>
+                    <button autoFocus type="button" className="secondary-button" onClick={() => setComposerSettingsOpen(false)}>Скрыть дополнительные настройки</button>
                     {conversationProjectId !== null && <div className="agent-skill-picker">
                             {operationErrors("agent", ["agentSkill", "saveAgentSkill"])}
                             <h3>Локальный навык</h3>
@@ -1647,43 +1774,58 @@ export default function App() {
                             </details>}
                             {!eligibleSkills.length && <small>В библиотеке проекта нет Markdown-файлов до 16 КиБ.</small>}
                     </div>}
-                            <small>Агент: калькулятор и поиск при явно подключённой папке; команды недоступны. До двух платных запросов с подтверждением.</small>
+                            <small>Агент может выполнить два действия. Одно подтверждение разрешает до трёх платных обращений к модели.</small>
                     {selectedMaterialIds.map((id) => { const item = projectMaterials.find((material) => material.id === id); return <div key={id}>
                         <span>{item?.name ?? "Материал недоступен"} · версия {item?.version} · {item?.size} Б</span>
                         <button type="button" disabled={busy} aria-label={`Убрать ${item?.name ?? "материал"} · версия ${item?.version ?? id}`} onClick={() => { setSelectedMaterialIds((ids) => ids.filter((value) => value !== id)); setContextPreview(null); }}>Убрать</button>
                     </div>; })}
                     {selectedMaterialIds.length > 0 && <button type="button" onClick={() => void openMaterials()}>Просмотреть выбранные версии</button>}
                     </section>}
-                    {contextPreview && previewSignature === contextSignature() && <>
-                    <p className="composer-summary" role="status">
-                        {contextPreview.model_source === "ollama" ? "Локально · Ollama" : contextPreview.model_id === "local-mock" ? "Тест · без сети" : "SimpleClaw · платный API"} · {contextPreview.model_id}
-                        {pendingAttachments.length + selectedMaterialIds.length > 0 && ` · Вложений ${pendingAttachments.length + selectedMaterialIds.length}`}
-                        {contextPreview.omitted_exchanges > 0 && ` · История сокращена на ${formatExchangeCount(contextPreview.omitted_exchanges)}`}
-                        {contextPreview.agent_skill && ` · Навык «${contextPreview.agent_skill.name}»`}
-                        {contextPreview.model_source === "simpleclaw" && contextPreview.model_id !== "local-mock" && " · Точная стоимость неизвестна"}
-                    </p>
-                    <details className="context-preview">
-                        <summary>Состав запроса</summary>
-                        <p>{contextPreview.model_id} · стиль: {{concise: "кратко", balanced: "сбалансированно", detailed: "подробно"}[contextPreview.response_style]} · текст {contextPreview.bytes} Б · запрос {contextPreview.request_bytes} Б · пропущено завершённых обменов: {contextPreview.omitted_exchanges}</p>
-                        <p>{contextPreview.warning}</p>
-                        {contextPreview.agent_skill && <p>В этом снимке включён навык «{contextPreview.agent_skill.name}», версия {contextPreview.agent_skill.version}, SHA-256 {contextPreview.agent_skill.sha256}. Текст инструкции показан ниже в составе сообщений.</p>}
-                        {contextPreview.messages.map((part, index) => <pre
-                            key={index}>{part.role} · {part.source_message_id ?? "новое сообщение или система"} · вложения: {part.attachment_ids.join(", ") || "нет"}{"\n"}{part.content}</pre>)}
-                    </details>
+                    {operationErrors("send")}
+                    {!settingsOpen && operationErrors("connection")}
+                    {!modelId && visible.length > 0 && <p role="status">{modelHint}</p>}
+                    {hasImage && !imageModelSupported && <p role="alert">{modelSource === "ollama" ? "Изображения в Ollama пока не поддерживаются. Удалите изображение из запроса." : "Изображения поддерживаются только для gpt-6-luna по документации SimpleClaw. Выберите эту модель или удалите изображение."}</p>}
+                    {modelSource === "simpleclaw" && modelId && modelId !== "local-mock" && !keySaved && <p role="alert">Для SimpleClaw нужен API-ключ. <Button type="button" onClick={openConnectionSettings}>Настройки подключения</Button></p>}
+                    {agentMode && <span className="agent-mode-chip">Агент · калькулятор{conversationProjectId !== null ? ", поиск и чтение в выбранной области" : ""}</span>}
+                    {modelSource === "simpleclaw" && operationErrors("catalog")}
                     </>}
-                    </>}
+                    summary={contextPreview && previewSignature === contextSignature() && <div className="composer-summary">
+                        <Dialog>
+                            <DialogTrigger className="secondary-button">Состав запроса</DialogTrigger>
+                            <DialogContent className="context-preview p-4" aria-describedby={undefined}>
+                                <DialogTitle>Состав запроса</DialogTitle>
+                                {agentMode && <p>{agentScope(contextPreview)}</p>}
+                                <p>{contextPreview.model_id} · стиль: {{concise: "кратко", balanced: "сбалансированно", detailed: "подробно"}[contextPreview.response_style]} · текст {contextPreview.bytes} Б · запрос {contextPreview.request_bytes} Б · пропущено завершённых обменов: {contextPreview.omitted_exchanges}</p>
+                                <p>{contextPreview.warning}</p>
+                                {contextPreview.agent_skill && <p>В этом снимке включён навык «{contextPreview.agent_skill.name}», версия {contextPreview.agent_skill.version}, SHA-256 {contextPreview.agent_skill.sha256}. Текст инструкции показан ниже в составе сообщений.</p>}
+                                {contextPreview.messages.map((part, index) => <pre
+                                    key={index}>{part.role} · {part.source_message_id ?? "новое сообщение или система"} · вложения: {part.attachment_ids.join(", ") || "нет"}{"\n"}{part.content}</pre>)}
+                                <DialogClose className="secondary-button">Закрыть</DialogClose>
+                            </DialogContent>
+                        </Dialog>
+                        <span role="status">
+                            {contextPreview.model_source === "simpleclaw" && contextPreview.model_id !== "local-mock" ? "Точная стоимость неизвестна" : "Без оплаты SimpleClaw"}
+                            {pendingAttachments.length + selectedMaterialIds.length > 0 && ` · Вложений ${pendingAttachments.length + selectedMaterialIds.length}`}
+                            {contextPreview.omitted_exchanges > 0 && ` · История сокращена на ${formatExchangeCount(contextPreview.omitted_exchanges)}`}
+                            {agentMode && " · До трёх платных обращений"}
+                            {contextPreview.agent_skill && " · Навык включён"}
+                        </span>
+                    </div>}
                     tools={<>
+                        <div className="composer-model">
                             <ModelPicker models={catalog?.models ?? []} categories={categories} value={modelId} source={modelSource} ollamaModels={ollamaModels} ollamaStatus={ollamaStatus} onRefreshOllama={() => void refreshOllamaCatalog()} disabled={busy}
-                                         fetchedAt={catalog?.fetched_at ?? null} catalogFailed={errors.some((error) => error.area === "catalog")}
+                                         fetchedAt={catalog?.fetched_at ?? null} catalogFailed={errors.some((error) => error.area === "catalog")} onRefreshCatalog={() => void refreshModelCatalog()}
                                          onChange={(id, source) => { setModelSource(source); setModelId(id); try { localStorage.setItem("model.source", source); localStorage.setItem("model.id", id); } catch { /* Selection still works for this session. */ } if (source === "ollama" || id !== "gpt-oss-20b") setAgentMode(false); setContextPreview(null); }}/>
-                            <select aria-label="Режим следующего запроса" value={agentMode ? "agent" : "chat"} disabled={busy} onChange={(event) => { setAgentMode(event.target.value === "agent"); setContextPreview(null); }}>
-                                <option value="chat">Чат</option>
-                                <option value="agent" disabled={modelSource === "ollama" || modelId !== "gpt-oss-20b"}>Агент · только gpt-oss-20b</option>
-                            </select>
-                            {agentMode && <span className="agent-mode-chip">Агент · калькулятор{conversationProjectId !== null ? " и поиск при подключённой папке" : ""}</span>}
-                            {modelSource === "simpleclaw" && operationErrors("catalog")}
-                            <details className="model-details">
-                                <summary>О модели</summary>
+                            {modelId && <span className="composer-route">{modelSource === "ollama" ? "Локально · Ollama" : modelId === "local-mock" ? "Тест · без сети" : "SimpleClaw · платный API"}</span>}
+                        </div>
+                        <select aria-label="Режим следующего запроса" value={agentMode ? "agent" : "chat"} disabled={busy} onChange={(event) => { setAgentMode(event.target.value === "agent"); setContextPreview(null); }}>
+                            <option value="chat">Чат</option>
+                            <option value="agent" disabled={modelSource === "ollama" || modelId !== "gpt-oss-20b"}>Агент · только gpt-oss-20b</option>
+                        </select>
+                        <Dialog>
+                            <DialogTrigger className="secondary-button">О модели</DialogTrigger>
+                            <DialogContent className="model-details p-4" aria-describedby={undefined}>
+                                <DialogTitle>О модели{modelId && ` · ${modelId}`}</DialogTitle>
                                 {modelSource === "simpleclaw" && <p>{catalog ? `Каталог: ${new Date(catalog.fetched_at * 1000).toLocaleString()}` : "Каталог ещё не загружен"}</p>}
                                 {modelSource === "ollama" && <p>Источник: Локально · Ollama. Сообщения обрабатываются на этом компьютере.</p>}
                                 {modelSource === "simpleclaw" && modelId !== "local-mock" && <>
@@ -1691,22 +1833,15 @@ export default function App() {
                                     <p>Окно контекста и токенизатор: неизвестны — каталог их не сообщает. Возможность работы с текстом отдельно для этой модели не подтверждена.</p>
                                     <p>Изображения: пример с gpt-6-luna опубликован в <a href="https://simple-claw.ru/docs/provider-api" target="_blank" rel="noreferrer">документации Provider API</a>, проверено 9 ноября 2026. Для остальных моделей поддержка неизвестна.</p>
                                     <label htmlFor="model-category">Ваша категория модели</label>
-                                    <select id="model-category" value={selectedCategory?.category ?? "other"} onChange={(event) => void changeCategory(event.target.value)}>
+                                    <select id="model-category" disabled={!modelId} value={selectedCategory?.category ?? "other"} onChange={(event) => void changeCategory(event.target.value)}>
                                         <option value="other">Остальные</option><option value="thinking">Мышление</option>
                                         <option value="speed">Скорость</option><option value="economy">Экономия</option>
                                     </select>
                                     <p>{selectedCategory ? `Помечено вами: ${new Date(selectedCategory.updated_at * 1000).toLocaleString()}. ` : ""}Свойства модели не проверены.</p>
                                 </>}
-                            </details>
-                    </>}
-                    afterActions={<>
-                    {operationErrors("send")}
-                    {!settingsOpen && operationErrors("connection")}
-                    {!modelId && <p role="status">Выберите модель для проверки состава запроса.</p>}
-                    {modelId && (!contextPreview || previewSignature !== contextSignature()) && <p className="composer-route">{modelSource === "ollama" ? "Локально · Ollama" : modelId === "local-mock" ? "Тест · без сети" : "SimpleClaw · платный API"} · {modelId}</p>}
-                    {hasImage && !imageModelSupported && <p role="alert">{modelSource === "ollama" ? "Изображения в Ollama пока не поддерживаются. Удалите изображение из запроса." : "Изображения поддерживаются только для gpt-6-luna по документации SimpleClaw. Выберите эту модель или удалите изображение."}</p>}
-                    {modelSource === "simpleclaw" && modelId !== "local-mock" && !keySaved && <p role="alert">Подключите API-ключ. <Button type="button" onClick={openConnectionSettings}>Настройки подключения</Button></p>}
-
+                                <DialogClose className="secondary-button">Закрыть</DialogClose>
+                            </DialogContent>
+                        </Dialog>
                     </>}/>
 
                 </div>
@@ -1753,8 +1888,8 @@ export default function App() {
                            else if (event.key === "Enter" && buttons?.length) { event.preventDefault(); buttons[0].click(); }
                        }}/>
                 <div className="command-list">
-                    {paletteConversations.map((item) => <button key={`conversation-${item.id}`} type="button" className="secondary-button" disabled={busy}
-                        onKeyDown={paletteResultKeyDown} onClick={() => { closePalette(); void switchConversation(item.id).then((switched) => { if (switched) setTasksView(false); }); }}>Беседа · {item.title}</button>)}
+                    {paletteConversations.map((item) => <button key={`conversation-${item.id}`} type="button" className="secondary-button"
+                        onKeyDown={paletteResultKeyDown} onClick={() => { paletteTrigger.current = promptField.current; closePalette(); void openConversation(item.id); }}>Беседа · {item.title}</button>)}
                     {paletteProjects.map((item) => <button key={`project-${item.id}`} type="button" className="secondary-button"
                         onKeyDown={paletteResultKeyDown} onClick={() => { closePalette(); setConversationSearch(""); setSearchMatches(null); setProjectFilter(item.id); setTasksView(false); navigation.setOpen(true); }}>Проект · {item.title}</button>)}
                     {paletteCommands.map((command) => <button key={command.id} type="button" className="secondary-button"
@@ -1791,15 +1926,15 @@ export default function App() {
                     </div>
                 </DialogContent>
             </Dialog>
-            <Dialog open={settingsOpen} onOpenChange={(open) => { setSettingsOpen(open); if (!open) setSettingsSection(null); }}>
-                <DialogContent className="settings-content" aria-describedby={undefined}
+            <Dialog open={settingsOpen} onOpenChange={(open) => { if (open) setSettingsOpen(true); else closeSettings(); }}>
+                <DialogContent className={`settings-content${settingsSection === null ? " w-[min(360px,calc(100%-32px))]" : ""}`} aria-describedby={undefined}
                                onCloseAutoFocus={(event) => {
                                    event.preventDefault();
                                    (settingsTrigger.current?.isConnected && settingsTrigger.current.offsetParent ? settingsTrigger.current : compactSettingsButton.current?.offsetParent ? compactSettingsButton.current : settingsButton.current)?.focus();
                                    settingsTrigger.current = null;
                                }}>
                 <header className="settings-header"><DialogTitle className="text-base font-semibold">Настройки</DialogTitle>
-                    <Button type="button" onClick={() => { setSettingsSection(null); closeSettings(); }}>Закрыть</Button></header>
+                    <Button type="button" onClick={closeSettings}>Закрыть</Button></header>
                 <div className={`settings-layout${settingsSection === null ? " settings-list" : " settings-detail"}`}>
                 <nav className="settings-section settings-nav" aria-label="Разделы настроек">
                     <Button ref={settingsFirstSection} type="button" autoFocus onClick={() => setSettingsSection("connection")}>Подключение</Button>
@@ -1811,7 +1946,9 @@ export default function App() {
                 {settingsSection !== null && <div className="settings-section settings-back"><Button type="button" autoFocus onClick={() => { setSettingsSection(null); requestAnimationFrame(() => settingsFirstSection.current?.focus()); }}>Назад к разделам</Button></div>}
                 {settingsSection === "connection" && <section className="settings-section" aria-labelledby="connection-title">
                     <h3 id="connection-title">Подключение</h3>
+                    {connectionFailure && <p role="alert">{connectionFailure}</p>}
                     {operationErrors("connection")}
+                    {operationErrors("catalog", ["catalog"])}
                     <p>Ключ начинается с sc_. Сохранение не проверяет его действительность и соединение с SimpleClaw.</p>
                     <label htmlFor="api-key">Ключ SimpleClaw · {keySaved ? "сохранён" : "не сохранён"}</label>
                     <input id="api-key" type="password" value={key} autoComplete="off"

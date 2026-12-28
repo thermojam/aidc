@@ -37,6 +37,7 @@
     "allow-retry-generation",
     "allow-select-branch",
     "allow-stop-generation",
+    "allow-get-agent-run",
     "allow-save-key",
     "allow-delete-key",
     "allow-key-status",

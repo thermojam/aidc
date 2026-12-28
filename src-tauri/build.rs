@@ -31,6 +31,7 @@ fn main() {
                 "retry_generation",
                 "select_branch",
                 "stop_generation",
+                "get_agent_run",
                 "save_key",
                 "delete_key",
                 "key_status",

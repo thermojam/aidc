@@ -1,3 +1,4 @@
+import ShellIcon from "../../ShellIcon";
 import {useEffect, useRef, useState, type ReactNode, type RefObject} from "react";
 
 type Material = {id: number; name: string; version: number};
@@ -12,12 +13,12 @@ type Props = {
     openVoice: () => void; openSettings: () => void; choosingWindow: boolean; hasSnapshot: boolean; isMac: boolean;
     captureWindowSnapshot: () => Promise<void>; submitPrompt: () => Promise<void>;
     stop: () => Promise<void>; contextChecking: boolean; contextReady: boolean; actionDisabled: boolean;
-    beforeInput: ReactNode; afterInput: ReactNode; tools: ReactNode; afterActions: ReactNode;
+    beforeInput: ReactNode; afterInput: ReactNode; summary: ReactNode; tools: ReactNode; promptLength: number;
 };
 
 export default function MessageComposer({prompt, promptField, busy, dropLoading, conversationProjectId, materialsAvailable,
     projectMaterials, pendingAttachments, selectedMaterialIds, onPromptChange, onMentionPromptChange, onSelectMaterial,
-    onSlashCommand, pickAttachment, pickImageAttachment, openVoice, openSettings, choosingWindow, hasSnapshot, isMac, captureWindowSnapshot, submitPrompt, stop, contextChecking, contextReady, actionDisabled, beforeInput, afterInput, tools, afterActions}: Props) {
+    onSlashCommand, pickAttachment, pickImageAttachment, openVoice, openSettings, choosingWindow, hasSnapshot, isMac, captureWindowSnapshot, submitPrompt, stop, contextChecking, contextReady, actionDisabled, beforeInput, afterInput, summary, tools, promptLength}: Props) {
     const [composerToolsOpen, setComposerToolsOpen] = useState(false);
     const composerMenu = useRef<HTMLDivElement>(null);
     const composerMenuButton = useRef<HTMLButtonElement>(null);
@@ -59,7 +60,6 @@ export default function MessageComposer({prompt, promptField, busy, dropLoading,
         if (mentionDisabled(item)) return;
         const replacement = "";
         const next = prompt.slice(0, mentionStart) + replacement + prompt.slice(promptCaret);
-        if (next.length > 2000) return;
         if (item.kind === "material") onSelectMaterial(item.id);
         const caret = mentionStart + replacement.length;
         onMentionPromptChange(next);
@@ -73,23 +73,26 @@ export default function MessageComposer({prompt, promptField, busy, dropLoading,
     const slashOpen = !!slashQuery && !mentionOpen && !slashDismissed;
     const activeSlash = Math.min(slashIndex, slashCommands.length - 1);
     const slashRemainder = prompt.slice(0, lineStart) + (lineEnd < 0 ? "" : prompt.slice(lineEnd + 1));
-    const slashDisabled = (command: string) => (busy && ["new", "context"].includes(command)) || (command === "context" && !slashRemainder.trim());
+    const slashDisabled = (command: string) => (busy && ["new", "context"].includes(command)) || (command === "context" && (!slashRemainder.trim() || Array.from(slashRemainder.trim()).length > 2000));
 
     function runSlashCommand(command: string) {
         setSlashDismissed(true);
         onSlashCommand(command, slashRemainder);
     }
 
-    return <form className="composer" onSubmit={(event) => { event.preventDefault(); void submitPrompt(); }}>
-        {beforeInput}
+    return <form className="composer" onSubmit={(event) => { event.preventDefault(); if (!actionDisabled) void submitPrompt(); }}>
+        <div className="composer-editor">
+            {beforeInput}
                     <label className="sr-only" htmlFor="prompt">Сообщение</label>
-                    <textarea ref={promptField} id="prompt" value={prompt} maxLength={2000} rows={2}
+                    <textarea ref={promptField} id="prompt" value={prompt} rows={2}
+                              aria-invalid={promptLength > 2000} aria-describedby={promptLength >= 1600 ? "prompt-count" : undefined}
                               aria-autocomplete="list" aria-controls={mentionOpen ? "material-mentions" : slashOpen ? "slash-commands" : undefined}
                               aria-activedescendant={mentionOpen && activeMention >= 0 ? `mention-${mentionItems[activeMention].kind}-${mentionItems[activeMention].id}` : slashOpen && activeSlash >= 0 ? `slash-command-${slashCommands[activeSlash].id}` : undefined}
                               onSelect={(event) => setPromptCaret(event.currentTarget.selectionStart)}
                               onBlur={(event) => { setSlashDismissed(true); if (!(event.relatedTarget instanceof HTMLElement && event.relatedTarget.id === "mention-pick-file")) setMentionDismissed(true); }}
                               onKeyDown={(event) => {
                                   if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                                  if (event.key === "Enter" && event.repeat && !event.shiftKey) { event.preventDefault(); return; }
                                   if (mentionOpen) {
                                       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setMentionDismissed(true); return; }
                                       if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); if (mentionItems.length) setMentionIndex((index) => (index + (event.key === "ArrowDown" ? 1 : -1) + mentionItems.length) % mentionItems.length); return; }
@@ -102,7 +105,7 @@ export default function MessageComposer({prompt, promptField, busy, dropLoading,
                                   }
                                   if (event.key !== "Enter" || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.defaultPrevented || slashOpen || mentionOpen) return;
                                   event.preventDefault();
-                                  void submitPrompt();
+                                  if (!actionDisabled) void submitPrompt();
                               }}
                               placeholder="Напишите сообщение" onChange={(event) => {
                         onPromptChange(event.target.value);
@@ -128,7 +131,6 @@ export default function MessageComposer({prompt, promptField, busy, dropLoading,
                             onClick={() => { if (!slashDisabled(command.id)) runSlashCommand(command.id); }}>{command.label}{command.id === "context" && !slashRemainder.trim() ? " · добавьте текст сообщения" : ""}</div>)}
                         {!slashCommands.length && <p role="status">Команды не найдены.</p>}
                     </div>}
-                    {prompt.length >= 1600 && <small aria-live="polite">{prompt.length}/2000</small>}
                     {composerToolsOpen && <div ref={composerMenu} className="composer-menu" role="menu" aria-label="Добавить к сообщению" onKeyDown={(event) => {
                         if (event.key === "Escape") { event.preventDefault(); setComposerToolsOpen(false); composerMenuButton.current?.focus(); }
                         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -146,16 +148,21 @@ export default function MessageComposer({prompt, promptField, busy, dropLoading,
                         {hasSnapshot && <small>Сначала прикрепите или удалите текущий снимок.</small>}
                         <button type="button" className="secondary-button" role="menuitem" onClick={() => { setComposerToolsOpen(false); openSettings(); }}>Дополнительные настройки…</button>
                     </div>}
-        {afterInput}
+            {afterInput}
+        </div>
+        {promptLength >= 1600 && <small id="prompt-count" aria-live="polite">
+            {promptLength}/2000{promptLength > 2000 && ` · Лишних символов: ${promptLength - 2000}. Сократите текст или приложите файл через «+».`}
+        </small>}
+        {summary}
         <div className="composer-footer">
             <div className="composer-tools">
                             <button ref={composerMenuButton} type="button" className="secondary-button" aria-label="Добавить вложение или открыть инструменты" aria-haspopup="menu" aria-expanded={composerToolsOpen} onClick={() => setComposerToolsOpen((open) => !open)}>+</button>
                 {tools}
             </div>
-            <div className="actions">
-                {busy ? <button type="button" onClick={() => void stop()}>Остановить</button> : <button type="submit" disabled={actionDisabled}>{contextChecking ? "Проверка…" : contextReady ? "Отправить" : "Проверить запрос"}</button>}
+            <div className="actions" onKeyDown={(event) => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}>
+                {!busy && <button type="button" className="voice-trigger" aria-label="Открыть голосовой ввод" title="Голосовой ввод" onClick={openVoice}><ShellIcon name="mic"/></button>}
+                {busy ? <button type="button" onClick={() => void stop()}>Остановить</button> : <button type="submit" disabled={actionDisabled && !contextChecking} aria-disabled={actionDisabled}>{contextChecking ? "Проверка…" : contextReady ? "Отправить" : "Проверить запрос"}</button>}
             </div>
         </div>
-        {afterActions}
     </form>;
 }

@@ -41,6 +41,7 @@ Promise.allSettled([
     invoke("retry_generation", {conversationId: 1, assistantId: 2, modelId: "synthetic-model", onEvent: new Channel()}),
     invoke("select_branch", {conversationId: 1, messageId: 2}),
     invoke("stop_generation"),
+    invoke("get_agent_run", {attemptId: 1}),
     invoke("save_key", {key: "viewer must fail"}),
     invoke("delete_key"),
     invoke("key_status"),
